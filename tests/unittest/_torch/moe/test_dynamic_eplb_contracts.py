@@ -1869,7 +1869,7 @@ def test_executors_of_one_engine_share_the_execution_stream():
 
 @pytest.mark.parametrize("plan", [None, "plan"])
 def test_route_wait_occurs_after_independent_staging(plan):
-    source = _TORCH_ROOT / "moe/fused_moe/mega_moe/mega_moe_cute_dsl.py"
+    source = _TORCH_ROOT / "moe/core/mega_moe/cutedsl.py"
     trace = []
 
     def stage_routes(
@@ -1878,27 +1878,21 @@ def test_route_wait_occurs_after_independent_staging(plan):
         parts = "+".join(name for name, on in (("ids", live_ids), ("rest", rest)) if on)
         trace.append(f"stage_routes:{ids_out.name},{weights_out.name}:{parts}")
 
-    impl = _extract_class(
-        source,
-        "TrtllmCutedslMegaMoeNvfp4Impl",
-        {"_stage_inputs"},
-        {
-            "torch": SimpleNamespace(
-                uint8="uint8",
-                ops=SimpleNamespace(trtllm=SimpleNamespace(megamoe_stage_routes=stage_routes)),
-            )
-        },
-    )
-
-    owner = impl()
-    owner._wait_rebalance_routes = lambda replica_plan=None: trace.append("wait")
+    namespace = {
+        "torch": SimpleNamespace(
+            uint8="uint8",
+            ops=SimpleNamespace(trtllm=SimpleNamespace(megamoe_stage_routes=stage_routes)),
+        ),
+    }
+    _extract_function(source, "stage_megamoe_inputs", namespace)
     bufs = SimpleNamespace(
         **{
             key: _StageTensor(key, trace)
             for key in ("topk_idx_local", "activation", "activation_sf", "topk_weights")
         }
     )
-    owner._stage_inputs(
+    namespace["stage_megamoe_inputs"](
+        wait_rebalance_routes=lambda plan: trace.append("wait"),
         bufs=bufs,
         x=_StageTensor("x", trace),
         x_sf=_StageTensor("sf", trace),
@@ -1914,7 +1908,6 @@ def test_route_wait_occurs_after_independent_staging(plan):
         assert trace == [
             "copy:activation",
             "copy:activation_sf",
-            "wait",
             "stage_routes:topk_idx_local,topk_weights:ids+rest",
         ]
     else:
