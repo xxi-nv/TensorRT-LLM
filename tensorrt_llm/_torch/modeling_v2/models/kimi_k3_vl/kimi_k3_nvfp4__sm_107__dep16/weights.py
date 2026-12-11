@@ -173,7 +173,10 @@ class K3MegaMoeNvfp4Experts(nn.Module):
         if self._weights_created:
             return
         self.spec.declare(self)
-        self.cache_derived_state()
+        # MetaInitMode declares placeholder planes. The loader binds their
+        # resident replacements in finalize() or the GMS cache_derived_state().
+        if not self.mega_fc1_weight.is_meta:
+            self.cache_derived_state()
         self._weights_created = True
 
     def cache_derived_state(self) -> None:

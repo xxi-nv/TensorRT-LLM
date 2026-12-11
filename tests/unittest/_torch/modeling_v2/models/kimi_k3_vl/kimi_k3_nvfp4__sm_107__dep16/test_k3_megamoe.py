@@ -373,6 +373,25 @@ def _rank_job(cases):
 
 
 @pytest.mark.cpu_only
+def test_k3_megamoe_binds_materialized_experts_after_meta_init():
+    from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+
+    target = importlib.import_module(f"{K3}.kimi_k3_nvfp4__sm_107__dep16.weights")
+    with MetaInitMode():
+        experts = target.K3MegaMoeNvfp4Experts(
+            num_experts=2, hidden_size=64, intermediate_size=64, ep_size=1, ep_rank=0
+        )
+        experts.create_weights()
+
+    assert experts.mega_fc1_weight.is_meta and experts.mega_fc2_weight_sf.is_meta
+    experts.to_empty(device="cpu")
+    # GMS readers bind the mapped planes without streaming checkpoint rows.
+    experts.cache_derived_state()
+    assert experts.weight_view.fc1_weight is experts.mega_fc1_weight
+    assert experts.weight_view.fc2_weight_sf is experts.mega_fc2_weight_sf
+
+
+@pytest.mark.cpu_only
 def test_k3_streamed_slots_match_launch_layout_and_rebind():
     """Check actual streamed rows against the layout, then replace a resident parameter."""
     target = importlib.import_module(f"{K3}.kimi_k3_nvfp4__sm_107__dep16.modeling")
@@ -381,6 +400,7 @@ def test_k3_streamed_slots_match_launch_layout_and_rebind():
         num_experts=4, hidden_size=h, intermediate_size=i, ep_size=2, ep_rank=1
     )
     experts.create_weights()
+    assert experts.weight_view.fc1_weight is experts.mega_fc1_weight
     experts.prepare_streaming_load()
     gen = torch.Generator().manual_seed(29)
 
