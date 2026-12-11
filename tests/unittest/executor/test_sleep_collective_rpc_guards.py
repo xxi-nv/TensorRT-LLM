@@ -952,6 +952,34 @@ class TestMnnvlSleepWakeupCoordination:
         resources[1].checkpoint_prepare.assert_not_called()
         assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.KV_CACHE])
 
+    def test_sleep_veto_on_fused_workspace_in_main_or_draft(self):
+        from torch import nn
+
+        from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl, MegaMoEDeepGemm
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+        # Both leaves bypass external communication and own their workspace.
+        cute = MegaMoECuteDsl.__new__(MegaMoECuteDsl)
+        nn.Module.__init__(cute)
+        cute._symm_providers = {}
+        dg = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
+        nn.Module.__init__(dg)
+        dg._symm_buffer = object()
+        executor = object.__new__(PyExecutor)
+        executor.model_engine = SimpleNamespace(model=nn.ModuleList([cute]))
+        executor.draft_model_engine = SimpleNamespace(model=nn.ModuleList([dg]))
+        executor.llm_args = SimpleNamespace(sleep_config=None)
+        executor._validate_moe_a2a_checkpoint_support()
+
+        executor.llm_args.sleep_config = object()
+        with pytest.raises(ValueError, match="DeepGEMM MegaMoE.*symmetric workspace"):
+            executor._validate_moe_a2a_checkpoint_support()
+        dg._symm_buffer = None
+        executor._validate_moe_a2a_checkpoint_support()
+        cute._symm_providers[32] = object()
+        with pytest.raises(ValueError, match="MegaMoE CuteDSL.*symmetric workspace"):
+            executor._validate_moe_a2a_checkpoint_support()
+
     def test_mnnvl_commit_reaches_peer_before_rank_zero_hook(self):
         from unittest.mock import patch
 

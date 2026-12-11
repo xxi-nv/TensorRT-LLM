@@ -372,6 +372,55 @@ def _rank_job(cases):
         raise
 
 
+@pytest.mark.cpu_only
+def test_k3_streamed_slots_match_launch_layout_and_rebind():
+    """Check actual streamed rows against the layout, then replace a resident parameter."""
+    target = importlib.import_module(f"{K3}.kimi_k3_nvfp4__sm_107__dep16.modeling")
+    h, i, slots = 128, 64, 2
+    experts = target.K3MegaMoeNvfp4Experts(
+        num_experts=4, hidden_size=h, intermediate_size=i, ep_size=2, ep_rank=1
+    )
+    experts.create_weights()
+    experts.prepare_streaming_load()
+    gen = torch.Generator().manual_seed(29)
+
+    def raw(n, k):
+        weight = torch.randint(0, 256, (n, k // 2), generator=gen, dtype=torch.uint8)
+        scale = torch.randint(0, 127, (n, k // 16), generator=gen, dtype=torch.uint8)
+        return weight, scale.view(torch.float8_e4m3fn)
+
+    ckpt = [(raw(i, h), raw(i, h), raw(h, i)) for _ in range(4)]
+    for slot, expert_id in enumerate(experts.initial_local_expert_ids):
+        experts.load_expert(
+            global_expert_id=expert_id, local_slot_id=slot, **_expert_tensors(ckpt, expert_id)
+        )
+    experts.finalize()
+    packed = experts.weight_view
+    local = ckpt[2:]
+    fc1_weights = torch.stack([torch.cat((w3[0], w1[0])) for w1, w3, _ in local])
+    fc1_scales = torch.stack([torch.cat((w3[1], w1[1])) for w1, w3, _ in local])
+    fc2_weights = torch.stack([w2[0] for _, _, w2 in local])
+    fc2_scales = torch.stack([w2[1] for _, _, w2 in local])
+    layout = packed.layout
+    assert torch.equal(packed.fc1_weight, layout.fc1_weight.apply(fc1_weights))
+    assert torch.equal(packed.fc1_weight_sf, layout.fc1_scale.apply(fc1_scales))
+    assert torch.equal(packed.fc2_weight, layout.fc2_weight.apply(fc2_weights))
+    assert torch.equal(packed.fc2_weight_sf, layout.fc2_scale.apply(fc2_scales))
+    torch.testing.assert_close(packed.fc31_alpha, torch.full((slots,), X_INPUT_SCALE))
+    torch.testing.assert_close(packed.fc2_alpha, torch.tensor([W2_INPUT_SCALE, W2_INPUT_SCALE / 2]))
+    torch.testing.assert_close(packed.fc1_norm_const, 1 / packed.fc2_alpha)
+
+    # A GMS reader receives resident tensors after construction; rebinding must only read them.
+    resident = torch.nn.Parameter(packed.fc2_weight.clone(), requires_grad=False)
+    experts.mega_fc2_weight = resident
+    experts.cache_derived_state()
+    assert experts.weight_view.fc2_weight is resident
+    wrong = torch.empty((slots, h, i), dtype=torch.uint8)[..., ::2]
+    experts.mega_fc2_weight = torch.nn.Parameter(wrong, requires_grad=False)
+    with pytest.raises(AssertionError, match="fc2_weight.*strides"):
+        experts.cache_derived_state()
+
+
 @pytest.mark.skipif(not _supported(), reason=f"needs {WORLD} SM100/SM103/SM107 GPUs and mpi4py")
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 def test_k3_megamoe_matches_v1(mpi_pool_executor):

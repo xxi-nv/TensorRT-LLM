@@ -2937,20 +2937,22 @@ class PyExecutor:
         from tensorrt_llm._torch.moe.fused_moe.communication.base import \
             CheckpointBlockable
 
-        blockers = []
-        for resource in self._mnnvl_checkpoint_resources(
-                list(ExecutorMemoryType)):
-            if not isinstance(resource, CheckpointBlockable):
-                continue
-            reason = resource.checkpoint_blocked_reason()
-            if reason is not None:
-                blockers.append(reason)
+        tags = list(ExecutorMemoryType)
+        # Fused backends and flat ModelCores own their peer mappings directly.
+        # External communications sharing one workspace are checked only once.
+        resources = itertools.chain(self._mnnvl_checkpoint_resources(tags),
+                                    self._checkpoint_model_modules(tags))
+        blockers = set()
+        for resource in resources:
+            if isinstance(resource, CheckpointBlockable):
+                reason = resource.checkpoint_blocked_reason()
+                if reason is not None:
+                    blockers.add(reason)
 
         if blockers:
             raise ValueError(
                 "sleep_config was requested, but the engine holds a resource that "
-                "cannot be checkpointed: " + "; ".join(sorted(set(blockers))) +
-                ". "
+                "cannot be checkpointed: " + "; ".join(sorted(blockers)) + ". "
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
@@ -6258,6 +6260,18 @@ class PyExecutor:
         finally:
             set_thread_local_mpi_comm(None)
 
+    def _checkpoint_model_modules(
+        self,
+        tags: list[ExecutorMemoryType],
+    ) -> Iterator[torch.nn.Module]:
+        for tag, engine in (
+            (ExecutorMemoryType.MODEL_ENGINE_MAIN, self.model_engine),
+            (ExecutorMemoryType.MODEL_ENGINE_DRAFT, self.draft_model_engine),
+        ):
+            model = getattr(engine, "model", None)
+            if tag in tags and model is not None:
+                yield from model.modules()
+
     def _mnnvl_checkpoint_resources(
         self,
         tags: list[ExecutorMemoryType],
@@ -6266,27 +6280,17 @@ class PyExecutor:
         from tensorrt_llm._torch.moe.fused_moe.communication.base import \
             CheckpointableCommunication
 
-        selected_engines = []
-        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tags:
-            selected_engines.append(self.model_engine)
-        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tags and self.draft_model_engine is not None:
-            selected_engines.append(self.draft_model_engine)
-
         resources: list[CheckpointableCommunication] = []
         seen = set()
-        for engine in selected_engines:
-            model = getattr(engine, "model", None)
-            if model is None:
+        for module in self._checkpoint_model_modules(tags):
+            resource = getattr(module, "comm", None)
+            if not isinstance(resource, CheckpointableCommunication):
                 continue
-            for module in model.modules():
-                resource = getattr(module, "comm", None)
-                if not isinstance(resource, CheckpointableCommunication):
-                    continue
-                key = resource.checkpoint_resource_key()
-                if key in seen:
-                    continue
-                seen.add(key)
-                resources.append(resource)
+            key = resource.checkpoint_resource_key()
+            if key in seen:
+                continue
+            seen.add(key)
+            resources.append(resource)
         return resources
 
     def _has_mnnvl_checkpoint_resources(

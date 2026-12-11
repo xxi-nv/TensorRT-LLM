@@ -87,6 +87,12 @@ import torch.distributed as dist
 # in ``_alloc_symm_provider`` and ``_ensure_local_staging`` ARE inside
 # that gate and therefore stay lazy at the call site.
 from tensorrt_llm._torch.moe import live_rows
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeBuffers as _MegaMoeBuffers
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
+    MegaMoECuteDslWeightView,
+    run_cutedsl_megamoe,
+    stage_megamoe_inputs,
+)
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
     _megamoe_ugpu_die_smid_mask,
@@ -412,44 +418,6 @@ def _fp4_quantize_has_sm_budget() -> bool:
 
 
 @dataclass(frozen=True)
-class MegaMoECuteDslWeightView:
-    """Bundles the MegaMoE-format weight tensors built by
-    ``NVFP4MegaMoECuteDslMethod.process_weights_after_loading``.
-
-    The kernel reads these as local-only (NOT through symmetric heap);
-    placement is unconstrained CUDA memory. Shapes match the
-    MegaMoE kernel ABI.
-
-    ``fc31_alpha`` / ``fc2_alpha`` / ``fc1_norm_const`` are per-expert
-    NVFP4 scale tensors consumed by the kernel ABI.
-    ``fc31_alpha`` and ``fc2_alpha`` are passed through as the FC1 / FC2
-    per-expert global scales, and ``fc1_norm_const`` is built from each
-    expert's raw ``w2.input_scale`` as the FC1-output / FC2-input NVFP4 quant
-    norm_const in ``NVFP4MegaMoECuteDslMethod.process_weights_after_loading``.
-    """
-
-    # NVFP4 packed bytes, stored natural ``(slots, N, K_bytes)`` with K
-    # (hidden//2 for fc1, intermediate//2 for fc2) innermost / stride-1.
-    # ``uint8`` and ``float4_e2m1fn_x2`` are both 1 byte/element, so the
-    # ``torch.float4_e2m1fn_x2`` re-view is a same-shape dtype reinterpret
-    # (each byte holds 2 packed fp4 along K). The kernel-input prep in the
-    # runner transposes the last two dims to a K-major ``(slots, K_bytes, N)``
-    # VIEW (K stays stride-1) before the kernel call.
-    # Storage shapes registered in ``NVFP4MegaMoECuteDslMethod.create_weights``.
-    fc1_weight: torch.Tensor  # uint8 storage (slots, expand_intermediate, hidden//2)
-    # FP8 atom-swizzled per-slot blocked scale, flattened to 1-D per slot.
-    fc1_weight_sf: torch.Tensor  # uint8 storage (slots, fc1_sf_flat_size)
-    fc2_weight: torch.Tensor  # uint8 storage (slots, hidden, intermediate//2)
-    fc2_weight_sf: torch.Tensor  # uint8 storage (slots, fc2_sf_flat_size)
-    # NVFP4 per-expert scale tensors consumed by the kernel ABI.
-    fc31_alpha: torch.Tensor  # (slots,) fp32; FC1 per-expert global scale
-    fc2_alpha: torch.Tensor  # (slots,) fp32; FC2 per-expert global scale
-    # (slots,) fp32; FC1-output (= FC2-input) NVFP4 quant norm_const, one
-    # reciprocal raw w2.input_scale per local expert slot.
-    fc1_norm_const: torch.Tensor
-
-
-@dataclass(frozen=True)
 class _StagingKey:
     """Key of one local staging set (``_ensure_local_staging``)."""
 
@@ -458,37 +426,6 @@ class _StagingKey:
     hidden: int
     device: str
     output_dtype: torch.dtype
-
-
-@dataclass(frozen=True)
-class _MegaMoeBuffers:
-    """Unified kernel-ABI view over MegaMoE CuteDSL's user-domain buffers.
-
-    Single-rank and multi-rank execution differ ONLY in where these
-    tensors physically live:
-
-      * ``ep_size == 1``: local CUDA memory; ``peer_offsets == [0]``.
-      * ``ep_size > 1``: peer-mapped symmetric heap regions from
-        ``MegaMoeSymmMemProvider``; ``peer_offsets[r] = peer_base[r] -
-        local_base``.
-
-    ``topk_idx_local`` stays in plain CUDA memory in BOTH paths because
-    the kernel reads it through ``input_topk_idx_buffer[token, slot]``
-    only on the local rank -- peers never call
-    ``peer_rank_ptr_mapper.map`` on it.
-
-    All tensors are sized to ``max_num_tokens`` along the leading
-    dimension so the kernel's compile-time constexpr matches the
-    buffer-time ``max_tokens_per_rank``.
-    """
-
-    activation: torch.Tensor  # (max_T, hidden // 2) uint8 (NVFP4 packed)
-    activation_sf: torch.Tensor  # (max_T, sf_bytes_per_row) uint8 (FP8 SF)
-    topk_weights: torch.Tensor  # (max_T, top_k) float32
-    combine_output: torch.Tensor  # (max_T, top_k, hidden) bf16
-    shared_workspace: torch.Tensor  # (shared_ws_bytes,) uint8
-    peer_offsets: Tuple[int, ...]  # length == world_size; (0,) for single-rank
-    topk_idx_local: torch.Tensor  # (max_T, top_k), int32 on Rubin, otherwise int64
 
 
 # ---------------------------------------------------------------------------
@@ -1418,6 +1355,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             empty = torch.empty(0, dtype=parameter.dtype, device=parameter.device)
             setattr(self, name, torch.nn.Parameter(empty, requires_grad=False))
         self._ugpu_weight_owner = None
+        if self.packed_weights_spec is not None:
+            self._bound_weight_view = None
         owner.close()
         return released
 
@@ -1636,6 +1575,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if self.quant_method is None:
             self.create_weights()
         super().cache_derived_state()
+        if self.packed_weights_spec is not None:
+            self._bound_weight_view = self.packed_weights_spec(self).bind_module(self)
 
     def pre_reload_weights(self) -> None:
         raise NotImplementedError(
@@ -1690,12 +1631,21 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             slot_ids.shape
         )
 
+    _run_cutedsl_core = staticmethod(run_cutedsl_megamoe)
+    packed_weights_spec = None
+    _bound_weight_view: Optional[MegaMoECuteDslWeightView] = None
+
+    def checkpoint_blocked_reason(self) -> Optional[str]:
+        if self._symm_providers:
+            return "MegaMoE CuteDSL peer-mapped symmetric workspace cannot be checkpointed"
+        return None
+
     def _build_weight_view(self) -> MegaMoECuteDslWeightView:
-        """Bundle the MegaMoE-format weight tensors registered by the
-        quant method. ``run_moe`` calls this once per chunk so the
-        kernel sees the latest dynamic-EPLB migration outcome (once
-        that path lands; currently the slots are static).
-        """
+        """Return the bound target operands or the live V1 weight planes."""
+        if self.packed_weights_spec is not None:
+            if self._bound_weight_view is None:
+                raise RuntimeError("MegaMoE weights must be bound after loading and before launch")
+            return self._bound_weight_view
         return MegaMoECuteDslWeightView(
             fc1_weight=self.mega_fc1_weight,
             fc1_weight_sf=self.mega_fc1_weight_sf,
@@ -1761,13 +1711,23 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
         if shared_target is not None:
             self._shared_quantized = (shared_target[0], x.shape[0])
-        if bucket is not None:
-            self._prestaged = (bucket[0], ids, weights, x_fp4, x_sf)
-            # The activation rows are in the bucket as quantize_input leaves them, so a launch
-            # given other routes (perfect router, calibrator replay) re-stages only the routes.
-            self._quantized_into = _QuantizedRows(x_fp4, x_sf, bucket[2], x.shape[0])
-        return MoEFusedRouteQuant(
+        result = MoEFusedRouteQuant(
             ids, weights, x_fp4, x_sf, routes_counted=route_counters is not None
+        )
+        if bucket is not None:
+            self._record_staged_route_quant(bucket[0], bucket[2], result)
+        return result
+
+    def _record_staged_route_quant(self, index_staging, activation_staging, result):
+        self._prestaged = (
+            index_staging,
+            result.token_selected_experts,
+            result.token_final_scales,
+            result.x,
+            result.x_sf,
+        )
+        self._quantized_into = _QuantizedRows(
+            result.x, result.x_sf, activation_staging, result.x.shape[0]
         )
 
     def _route_quant_bucket(self, num_tokens: int, top_k: int, device, output_dtype):
@@ -2283,84 +2243,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             topk_idx_local=staging["topk_idx"],
         )
 
-    def _stage_inputs(
-        self,
-        *,
-        bufs: _MegaMoeBuffers,
-        x: torch.Tensor,
-        x_sf: torch.Tensor,
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-        num_tokens: int,
-        top_k: int,
-        stage_activation: bool,
-        stage_weights: bool = True,
-        replica_plan=None,
-        live_row_word: Optional[torch.Tensor] = None,
-    ) -> None:
-        """Copy live rows of the user-domain inputs into the kernel's
-        pre-allocated buffers and reset the padded tail. ``stage_activation``
-        and ``stage_weights`` are cleared for what a fused route+quant launch
-        already wrote there; under a replica plan that launch writes the gate
-        weights and both tails too, so only the live rows' slot ids stage.
-
-        Same code for single-rank (writes land in local CUDA) and
-        multi-rank (writes land in symmetric heap regions visible to
-        peers). The buffer source is selected upstream by
-        :meth:`_acquire_buffers`.
-
-        One op stages the routes of the whole bucket: rows ``[0,
-        num_tokens)`` of ``topk_idx_local`` and ``topk_weights`` get the
-        slot ids (widened to the kernel's index dtype) and gate weights,
-        rows ``[num_tokens, max_T)`` get ``-1`` and ``0.0``. The kernel
-        routes every row whose slot id is valid, and the combine writes
-        one cell per ``(token, k in [0, top_k))`` whatever the id, so
-        both tails are rewritten on every launch. The op depends on
-        ``num_tokens`` alone, so a CUDA graph replay resets rows that an
-        eager launch into the same bucket wrote after the capture.
-
-        With ``live_row_word`` (the forward's word, ``moe/live_rows.py``),
-        the op reads it on the device and stages only the leading live
-        rows' routes; the rows of padding requests get ``-1`` and ``0.0``
-        like the tail, so the kernel neither routes nor computes them.
-
-        With a ``replica_plan`` the staging splits around its route wait:
-        the gate weights and both tails before it, the live rows' slot ids
-        (at most ``num_tokens`` rows) after it.
-        """
-        if topk_idx.shape[0] != num_tokens:
-            raise ValueError(
-                f"MegaMoECuteDsl staging got {topk_idx.shape[0]} route rows for {num_tokens} tokens"
-            )
-        if stage_activation and num_tokens > 0:
-            bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
-            bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
-        if replica_plan is None:
-            self._wait_rebalance_routes(replica_plan)  # nothing to wait for
-            torch.ops.trtllm.megamoe_stage_routes(
-                topk_idx, topk_weights, bufs.topk_idx_local, bufs.topk_weights, live_row_word
-            )
-            return
-        # A replica plan's HALO-Q kernel rewrites the routes: the gate weights and both tails
-        # stage while it runs, and only the live rows' slot ids wait for its routes.
-        if stage_weights:
-            torch.ops.trtllm.megamoe_stage_routes(
-                topk_idx,
-                topk_weights,
-                bufs.topk_idx_local,
-                bufs.topk_weights,
-                live_row_word,
-                live_ids=False,
-            )
-        self._wait_rebalance_routes(replica_plan)
-        torch.ops.trtllm.megamoe_stage_routes(
-            topk_idx,
-            topk_weights,
-            bufs.topk_idx_local,
-            bufs.topk_weights,
-            live_row_word,
-            rest=False,
-        )
+    def _stage_inputs(self, **kwargs) -> None:
+        stage_megamoe_inputs(wait_rebalance_routes=self._wait_rebalance_routes, **kwargs)
 
     def _launch_megamoe_kernel(
         self,
@@ -2546,13 +2430,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 activation_sf=_as_fp8_sf(activation_sf),
                 topk_idx=topk_idx,
                 topk_weights=topk_weights,
-                fc1_weight=_as_nvfp4(weight_view.fc1_weight),
-                fc1_weight_sf=_as_fp8_sf(weight_view.fc1_weight_sf),
-                fc2_weight=_as_nvfp4(weight_view.fc2_weight),
-                fc2_weight_sf=_as_fp8_sf(weight_view.fc2_weight_sf),
-                fc1_alpha=weight_view.fc31_alpha,
-                fc2_alpha=weight_view.fc2_alpha,
-                fc1_norm_const=weight_view.fc1_norm_const,
+                **weight_view.kernel_operands(),
                 combine_output=combine_output,
                 shared_workspace=shared_workspace,
                 world_size=world_size,
@@ -2628,6 +2506,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         launch leaves the live input and output of the calling bucket alone.
         """
         key = (
+            type(self)._launch_megamoe_kernel,
             tuple(self._maxt_buckets),
             self.ep_size,
             hidden,
@@ -2841,27 +2720,6 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 topk_idx = topk_idx.to(torch.int32).contiguous()
             if self._slot_of_expert is not None:
                 topk_idx = self.slots_of_experts(topk_idx)
-        use_direct_inputs = (
-            not inputs_staged
-            and self._may_read_inputs_in_place(num_tokens, launch_max_T)
-            and x.shape == bufs.activation.shape
-            and x_sf.shape == bufs.activation_sf.shape
-            and x.is_contiguous()
-            and x_sf.is_contiguous()
-        )
-        use_direct_routing_inputs = (
-            use_direct_inputs
-            and topk_idx.shape == (launch_max_T, top_k)
-            and topk_weights.shape == (launch_max_T, top_k)
-            and topk_idx.dtype == self._topk_idx_dtype
-            and topk_weights.dtype == torch.float32
-            and topk_idx.device == device
-            and topk_weights.device == device
-            and topk_idx.is_contiguous()
-            and topk_weights.is_contiguous()
-            and topk_idx.data_ptr() % 16 == 0
-            and topk_weights.data_ptr() % 16 == 0
-        )
         # quantize_input already quantized into this bucket's staging: x and x_sf are its
         # leading rows, so there is nothing to copy. The very views it returned need no storage
         # check.
@@ -2892,48 +2750,36 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     f"{bufs.activation.data_ptr():#x}. Set the bucket hint before quantize_input "
                     f"and run_moe on its output."
                 )
-        if routes_staged:
-            if not use_direct_inputs and not activation_staged and num_tokens > 0:
-                bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
-                bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
-        elif not use_direct_routing_inputs:
-            self._stage_inputs(
-                bufs=bufs,
-                x=x,
-                x_sf=x_sf,
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_tokens=num_tokens,
-                top_k=top_k,
-                stage_activation=not use_direct_inputs and not activation_staged,
-                stage_weights=not payload_staged,
-                replica_plan=replica_plan,
-                live_row_word=(
-                    live_rows.current_word(device)
-                    if launch_max_T in self._padding_drop_buckets
-                    else None
-                ),
-            )
-        return self._launch_megamoe_kernel(
-            activation=x if use_direct_inputs else bufs.activation,
-            activation_sf=x_sf if use_direct_inputs else bufs.activation_sf,
-            topk_idx=topk_idx if use_direct_routing_inputs else bufs.topk_idx_local,
-            topk_weights=topk_weights if use_direct_routing_inputs else bufs.topk_weights,
+        return self._run_cutedsl_core(
+            bufs=bufs,
+            x=x,
+            x_sf=x_sf,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
             weight_view=weight_view,
-            combine_output=bufs.combine_output,
-            shared_workspace=bufs.shared_workspace,
-            world_size=self.ep_size,
-            local_rank=self.ep_rank,
+            num_tokens=num_tokens,
             top_k=top_k,
             hidden=hidden,
-            peer_offsets=bufs.peer_offsets,
-            num_tokens=num_tokens,
+            intermediate=self.intermediate_size_per_partition,
+            local_experts=self.compute_slot_count,
             output_dtype=output_dtype,
+            world_size=self.ep_size,
+            local_rank=self.ep_rank,
             launch_max_T=launch_max_T,
+            stage_inputs=self._stage_inputs,
+            launch=self._launch_megamoe_kernel,
+            direct_inputs_eligible=not inputs_staged
+            and self._may_read_inputs_in_place(num_tokens, launch_max_T),
+            routes_staged=routes_staged,
+            activation_staged=activation_staged,
+            payload_staged=payload_staged,
             replica_plan=replica_plan,
-            # Direct routing inputs imply direct activation inputs.
-            staged_inputs=not use_direct_inputs,
             before_launch=before_launch,
+            live_row_word=(
+                live_rows.current_word(device)
+                if launch_max_T in self._padding_drop_buckets
+                else None
+            ),
         )
 
 

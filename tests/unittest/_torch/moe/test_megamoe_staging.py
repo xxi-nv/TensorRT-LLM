@@ -63,13 +63,27 @@ def preparation_backend(monkeypatch):
         _launch_buffers={},
         dtype=torch.bfloat16,
         hidden_size=64,
+        expert_size_per_partition=4,
+        intermediate_size_per_partition=32,
+        intermediate_size_expand_ratio=2,
         routing_method=SimpleNamespace(experts_per_token=2),
         fc31_input_scale=torch.ones(1),
         fc31_act_scale=None,
-        quant_method=object(),
+        quant_method=SimpleNamespace(cache_derived_state=lambda module: None),
         layer_load_balancer=None,
     ).items():
         setattr(backend, name, value)
+    for name, shape in (
+        ("mega_fc1_weight", (4, 64, 32)),
+        ("mega_fc2_weight", (4, 64, 16)),
+        ("mega_fc1_weight_sf", (4, 512)),
+        ("mega_fc2_weight_sf", (4, 512)),
+    ):
+        backend.register_parameter(
+            name, torch.nn.Parameter(torch.zeros(shape, dtype=torch.uint8), requires_grad=False)
+        )
+    for name in ("fc31_alpha", "fc2_alpha", "fc1_norm_const"):
+        backend.register_parameter(name, torch.nn.Parameter(torch.ones(4), requires_grad=False))
 
     def build(**kwargs):
         bucket, dtype = kwargs["launch_max_T"], kwargs["output_dtype"]
@@ -78,7 +92,7 @@ def preparation_backend(monkeypatch):
             activation_sf=torch.zeros(bucket, 4, dtype=torch.uint8),
             topk_idx_local=torch.zeros(bucket, 2, dtype=torch.int64),
             topk_weights=torch.zeros(bucket, 2),
-            combine_output=torch.zeros(bucket, 64, dtype=dtype),
+            combine_output=torch.zeros(bucket, 1, 64, dtype=dtype),
             shared_workspace=torch.zeros(1),
             peer_offsets=(0, 0),
         )
@@ -88,7 +102,6 @@ def preparation_backend(monkeypatch):
         return buffers
 
     backend._build_buffers = build
-    backend._build_weight_view = lambda: None
     backend._stage_inputs = lambda **kwargs: None
     backend._launch_megamoe_kernel = lambda **kwargs: kwargs["combine_output"]
     backend._acquire_buffers(
@@ -192,16 +205,37 @@ def _glm_sm107_moe(*names):
         pytest.skip(f"this installation does not carry the GLM-5.2 SM107 target: {error}")
 
 
-def test_rubin_direct_launch_spends_the_quantize_input_preparation(preparation_backend):
+@pytest.fixture
+def rubin_preparation_backend(preparation_backend):
+    (megamoe,) = _glm_sm107_moe("megamoe")
+    backend = preparation_backend
+    backend.__class__ = megamoe.RubinMegaMoE
+    backend.cache_derived_state()
+    backend._pending_direct_stage = backend._deferred_topk_tokens = None
+    backend._launch_defer = False
+    backend.apply_topk_in_fc1 = True
+    backend.act_alpha = backend.act_beta = backend.act_clamp = None
+    backend.combine_format = "bf16"
+    return backend
+
+
+def _direct_stage(megamoe, bucket, ids, weights_in, activation, sf):
+    rows, top_k = ids.shape
+    indices = torch.full((bucket, top_k), -1, dtype=torch.int32)
+    weights = torch.zeros(bucket, top_k)
+    indices[:rows].copy_(ids)
+    weights[:rows].copy_(weights_in)
+    return megamoe.DirectStage(bucket, rows, indices, weights, activation, sf)
+
+
+def test_rubin_direct_launch_spends_the_quantize_input_preparation(rubin_preparation_backend):
     """Regression: a GLM-5.2 SM107 direct launch kept the output dtype and the staged-rows record
     of quantize_input, so a later launch into a bucket without a staging raised at its check."""
     from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 
     (megamoe,) = _glm_sm107_moe("megamoe")
-    backend = preparation_backend
-    backend.__class__ = megamoe.RubinMegaMoE
-    backend._pending_direct_stage = backend._deferred_topk_tokens = None
-    backend._launch_defer, backend._maxt_buckets = False, (4, 8, 16)
+    backend = rubin_preparation_backend
+    backend._maxt_buckets = (4, 8, 16)
     backend.set_adaptive_launch_tokens(None)  # a forward that set neither the hint nor a dtype
     cpu = torch.device("cpu")
     backend._acquire_buffers(
@@ -215,9 +249,13 @@ def test_rubin_direct_launch_spends_the_quantize_input_preparation(preparation_b
 
     for _ in range(2):  # direct decodes, in RubinFusedCommScheduler's order
         rows = torch.zeros(8, 32, dtype=torch.uint8), torch.zeros(8, 4, dtype=torch.uint8)
-        stage = megamoe.DirectStage(8, 3, ids, weights, *rows)
+        stage = _direct_stage(megamoe, 8, ids, weights, *rows)
         quantized = backend.quantize_input_into(x, stage)
         backend.set_adaptive_launch_tokens(8)
+        launch(*quantized)
+    quantized = backend.quantize_input_into(x, stage)
+    backend.set_adaptive_launch_tokens(4)
+    with pytest.raises(RuntimeError, match="does not match the lockstep launch bucket"):
         launch(*quantized)
     backend.set_adaptive_launch_tokens(4, output_dtype=torch.bfloat16)  # a bucket never launched
     launch(*backend.quantize_input(x))
@@ -294,41 +332,22 @@ def test_rubin_glm_buckets_read_the_kernel_properties_by_name(monkeypatch):
 @pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("bucket", [32, 64, 128, 192])
 def test_rubin_generation_buckets_issue_before_launch_before_the_kernel(
-    preparation_backend, monkeypatch, bucket, direct
+    rubin_preparation_backend, monkeypatch, bucket, direct
 ):
     """Regression: GLM-5.2 SM107's generation-bucket launches dropped MoERunContext.before_launch,
     so under online EPLB the kernel could run alongside the statistic allreduce and hang."""
+    from _torch.modeling_v2._validating import validating
+
     from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 
     runner, megamoe = _glm_sm107_moe("megamoe_runner", "megamoe")
     assert bucket in runner.GEN_TOKEN_BUCKETS
-    backend = preparation_backend
-    backend.__class__ = megamoe.RubinMegaMoE
+    backend = rubin_preparation_backend
     del backend._launch_megamoe_kernel  # the generation-bucket launch, down to the runner
-    backend._pending_direct_stage = backend._deferred_topk_tokens = None
-    backend._launch_defer = False
     backend._maxt_buckets, backend.max_num_tokens = (32, 64, 128, 192), 192
     backend._symm_providers = {b: SimpleNamespace(cute_views=None) for b in backend._maxt_buckets}
     backend._use_in_kernel_fc2_reduce = lambda max_T: False
     backend._cute_weight_cache = None
-    # compute_slot_count and expand_intermediate_size_per_partition derive from these.
-    for name, value in dict(
-        expert_size_per_partition=4,
-        intermediate_size_per_partition=32,
-        intermediate_size_expand_ratio=2,
-        apply_topk_in_fc1=True,
-        act_clamp=None,
-        combine_format="bf16",
-    ).items():
-        setattr(backend, name, value)
-    weights = SimpleNamespace(
-        **{name: torch.zeros(1, dtype=torch.uint8) for name in ("fc1_weight", "fc2_weight")},
-        **{name: torch.zeros(1, dtype=torch.uint8) for name in ("fc1_weight_sf", "fc2_weight_sf")},
-        fc31_alpha=None,
-        fc2_alpha=None,
-        fc1_norm_const=None,
-    )
-    backend._build_weight_view = lambda: weights
     trace = []
     monkeypatch.setattr(megamoe, "get_rubin_runner", lambda **kw: object())
     monkeypatch.setattr(megamoe, "run_rubin_megamoe", lambda *a, **kw: trace.append("launch"))
@@ -338,8 +357,8 @@ def test_rubin_generation_buckets_issue_before_launch_before_the_kernel(
     if direct:  # RubinFusedCommScheduler's order: quantize into the stage, then the bucket hint
         backend.set_adaptive_launch_tokens(None)
         activation = torch.zeros(bucket, 32, dtype=torch.uint8)
-        stage = megamoe.DirectStage(
-            bucket, rows, ids, weights_in, activation, torch.zeros(bucket, 4, dtype=torch.uint8)
+        stage = _direct_stage(
+            megamoe, bucket, ids, weights_in, activation, torch.zeros(bucket, 4, dtype=torch.uint8)
         )
         quantized, sf = backend.quantize_input_into(x, stage)
         backend.set_adaptive_launch_tokens(bucket)
@@ -354,5 +373,40 @@ def test_rubin_generation_buckets_issue_before_launch_before_the_kernel(
         output_dtype=torch.bfloat16,
         before_launch=lambda: trace.append("wait"),
     )
-    backend.run_moe(context)
+    with validating(megamoe.megamoe_nvfp4):
+        backend.run_moe(context)
     assert trace == ["wait", "launch"]
+
+
+def test_rubin_direct_warmup_primes_other_buckets_once(rubin_preparation_backend, monkeypatch):
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
+
+    (megamoe,) = _glm_sm107_moe("megamoe")
+    backend = rubin_preparation_backend
+    backend._maxt_buckets = (32, 64)
+    backend._symm_providers = {bucket: object() for bucket in backend._maxt_buckets}
+    monkeypatch.setattr(megamoe, "_MEGAMOE_PRIME_LADDER", True)
+    monkeypatch.setattr(megamoe, "_MEGAMOE_PRIMED_LADDERS", set())
+    monkeypatch.setattr(megamoe.AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=True))
+    launches = []
+
+    def record_launch(**kwargs):
+        launches.append((kwargs["launch_max_T"], kwargs["num_tokens"]))
+        return kwargs["combine_output"]
+
+    backend._launch_megamoe_kernel = record_launch
+    x = torch.zeros(3, 64, dtype=torch.bfloat16)
+    ids, weights = torch.zeros(3, 2, dtype=torch.int32), torch.ones(3, 2)
+    stage = _direct_stage(
+        megamoe,
+        64,
+        ids,
+        weights,
+        torch.zeros(64, 32, dtype=torch.uint8),
+        torch.zeros(64, 4, dtype=torch.uint8),
+    )
+    for _ in range(2):
+        q, sf = backend.quantize_input_into(x, stage)
+        backend.set_adaptive_launch_tokens(64)
+        backend.run_moe(MoERunContext(ids, weights, q, sf, output_dtype=x.dtype))
+    assert launches == [(32, 0), (64, 3), (64, 3)]

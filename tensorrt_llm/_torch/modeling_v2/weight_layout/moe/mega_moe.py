@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -42,7 +43,13 @@ from .spec import (
     _transform,
 )
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoECuteDslWeightView
+
+
 __all__ = [
+    "build_megamoe_nvfp4_launch_layout",
+    "assert_megamoe_nvfp4_weights_match_layout",
     "build_megamoe_shared_expert_weight_layout",
 ]
 
@@ -177,3 +184,68 @@ def build_megamoe_shared_expert_weight_layout(
         _megamoe_shared_expert_scale(2 * inter_part, hidden_size, fc1_dtype, interleave_fc1=True),
         _megamoe_shared_expert_scale(hidden_size, inter_part, fc2_dtype, interleave_fc1=False),
     )
+
+
+def build_megamoe_nvfp4_launch_layout(
+    hidden: int, intermediate: int, local_experts: int
+) -> MoEWeightLayout:
+    """Return the actual local slot bank's gate/up interleave and blocked scale layouts."""
+    from .registry import build_moe_weight_layout
+
+    return build_moe_weight_layout(
+        "megamoe_cutedsl_nvfp4",
+        hidden_size=hidden,
+        inter_part=intermediate,
+        num_experts=local_experts,
+    )
+
+
+def assert_megamoe_nvfp4_weights_match_layout(
+    weights: MegaMoECuteDslWeightView,
+    layout: MoEWeightLayout,
+    *,
+    hidden: int,
+    intermediate: int,
+    local_experts: int,
+) -> None:
+    """Check the recipe as well as the physical operands the kernel will actually receive."""
+    assert weights.layout is not None, "MegaMoE weights must carry their launch layout"
+    assert weights.layout.fingerprint() == layout.fingerprint(), (
+        "MegaMoE layout fingerprint mismatch"
+    )
+    assert layout.fc1_scale is not None and layout.fc2_scale is not None
+    checks = (
+        ("fc1_weight", weights.fc1_weight, layout.fc1_weight, (2 * intermediate, hidden // 2)),
+        ("fc2_weight", weights.fc2_weight, layout.fc2_weight, (hidden, intermediate // 2)),
+        (
+            "fc1_weight_sf",
+            weights.fc1_weight_sf,
+            layout.fc1_scale,
+            (2 * intermediate, hidden // 16),
+        ),
+        ("fc2_weight_sf", weights.fc2_weight_sf, layout.fc2_scale, (hidden, intermediate // 16)),
+    )
+    device = weights.fc1_weight.device
+    for name, actual, transform, logical_shape in checks:
+        expected = transform.apply(
+            torch.empty((local_experts, *logical_shape), device="meta", dtype=transform.input_dtype)
+        )
+        assert actual.shape == expected.shape, (
+            f"{name} shape {actual.shape}, expected {expected.shape}"
+        )
+        assert actual.dtype == expected.dtype, (
+            f"{name} dtype {actual.dtype}, expected {expected.dtype}"
+        )
+        assert actual.stride() == expected.stride() and actual.is_contiguous(), (
+            f"{name} packed strides"
+        )
+        assert actual.device == device, f"{name} must share the expert weights' device"
+        assert actual.is_meta or actual.data_ptr() % 16 == 0, f"{name} requires 16-byte alignment"
+    for name in ("fc31_alpha", "fc2_alpha", "fc1_norm_const"):
+        actual = getattr(weights, name)
+        assert actual.shape == (local_experts,) and actual.dtype == _FP32, (
+            f"{name} must be FP32 per slot"
+        )
+        assert actual.stride() == (1,) and actual.is_contiguous(), f"{name} packed strides"
+        assert actual.device == device, f"{name} must share the expert weights' device"
+        assert actual.is_meta or actual.data_ptr() % 4 == 0, f"{name} requires FP32 alignment"

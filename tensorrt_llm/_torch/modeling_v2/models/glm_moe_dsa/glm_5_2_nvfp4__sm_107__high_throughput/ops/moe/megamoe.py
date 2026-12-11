@@ -6,6 +6,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_nvfp4 import megamoe_nvfp4
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as shared
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     megamoe_activation_sf_bytes_per_row,
@@ -31,6 +32,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Mode
 
 from ... import native_ops
 from ...kernels.moe.constants import DEFERRED_TOPK_REDUCE_BUCKETS, GEN_TOKEN_BUCKETS
+from ...weights import moe_weights_spec
 from .megamoe_runner import (
     get_rubin_runner,
     query_rubin_kernel_properties,
@@ -57,6 +59,8 @@ class DirectStage:
 class RubinMegaMoE(MegaMoECuteDsl):
     # Launches and sizes its kernels itself, without the localized weight layout.
     _supports_ugpu_localization = False
+    _run_cutedsl_core = staticmethod(megamoe_nvfp4)
+    packed_weights_spec = staticmethod(moe_weights_spec)
 
     def __init__(self, **kwargs):
         self._direct_stage_enabled = True
@@ -332,23 +336,25 @@ class RubinMegaMoE(MegaMoECuteDsl):
                 output_dtype=kwargs["output_dtype"],
                 launch_max_T=launch_max_T,
             )
-            return self._launch_megamoe_kernel(
-                activation=stage.activation,
-                activation_sf=stage.activation_sf,
+            return self._run_cutedsl_core(
+                bufs=bufs,
+                x=stage.activation,
+                x_sf=stage.activation_sf,
                 topk_idx=stage.topk_idx,
                 topk_weights=stage.topk_weights,
                 weight_view=kwargs["weight_view"],
-                combine_output=bufs.combine_output,
-                shared_workspace=bufs.shared_workspace,
                 world_size=self.ep_size,
                 local_rank=self.ep_rank,
                 top_k=kwargs["top_k"],
                 hidden=kwargs["hidden"],
-                peer_offsets=bufs.peer_offsets,
+                intermediate=int(self.intermediate_size_per_partition),
+                local_experts=self.compute_slot_count,
                 num_tokens=kwargs["num_tokens"],
                 output_dtype=kwargs["output_dtype"],
                 launch_max_T=launch_max_T,
-                staged_inputs=True,
+                stage_inputs=self._stage_inputs,
+                launch=self._launch_megamoe_kernel,
+                staged=True,
                 before_launch=kwargs.get("before_launch"),
             )
         finally:
@@ -389,21 +395,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
             output[:n].zero_()
         if n > 0:
             output = output[:n]
-        weights = kw["weight_view"]
-        inputs = [
-            _as_nvfp4(kw["activation"]),
-            _as_fp8_sf(kw["activation_sf"]),
-            kw["topk_idx"],
-            kw["topk_weights"],
-            _as_nvfp4(weights.fc1_weight),
-            _as_fp8_sf(weights.fc1_weight_sf),
-            _as_nvfp4(weights.fc2_weight),
-            _as_fp8_sf(weights.fc2_weight_sf),
-            weights.fc31_alpha,
-            weights.fc2_alpha,
-            weights.fc1_norm_const,
-            output,
-        ]
+        operands = kw["weight_view"].kernel_operands()
         # This backend takes MoERunContext.before_launch (the EPLB statistic-allreduce wait): the
         # generation kernel waits for the other ranks inside the kernel, as the generic one does.
         if kw.get("before_launch") is not None:
@@ -416,9 +408,14 @@ class RubinMegaMoE(MegaMoECuteDsl):
         try:
             launch = run_rubin_megamoe_op if torch.compiler.is_compiling() else run_rubin_megamoe
             launch(
-                *inputs,
+                activation=_as_nvfp4(kw["activation"]),
+                activation_sf=_as_fp8_sf(kw["activation_sf"]),
+                topk_idx=kw["topk_idx"],
+                topk_weights=kw["topk_weights"],
+                combine_output=output,
                 shared_workspace=kw["shared_workspace"],
                 peer_offsets=list(kw["peer_offsets"]),
+                **operands,
                 **runner_args,
             )
         finally:

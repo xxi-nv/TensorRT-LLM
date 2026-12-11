@@ -57,7 +57,13 @@ def test_fastlaunch_never_replays_a_stale_launch(monkeypatch, invalidate):
     backend._shared_expert = None
     backend.tactic_autotune = False
     monkeypatch.setattr(backend, "_fast_launch_key", lambda **kw: ("bucket", 128), raising=False)
-    monkeypatch.setattr(backend, "_fast_relaunch", lambda launch, **kw: "replayed", raising=False)
+    events = []
+
+    def replay(launch, **kwargs):
+        events.append("replay")
+        return "replayed"
+
+    monkeypatch.setattr(backend, "_fast_relaunch", replay, raising=False)
     monkeypatch.setattr(megamoe_op, "_MEGAMOE_FENCED_KEYS", set())
     monkeypatch.setattr(megamoe_op, "_MEGAMOE_FENCED_KEY_WS_REFS", {})
     monkeypatch.setattr(local_runner, "local_runner_class", lambda: None)
@@ -90,16 +96,22 @@ def test_fastlaunch_never_replays_a_stale_launch(monkeypatch, invalidate):
     )
     buffers = {name: torch.zeros(4, dtype=torch.uint8) for name in names}
 
-    def launch():
+    def launch(**kwargs):
         return backend._launch_megamoe_kernel(
-            num_tokens=3, hidden=8, output_dtype=torch.bfloat16, launch_max_T=128, **buffers
+            num_tokens=3,
+            hidden=8,
+            output_dtype=torch.bfloat16,
+            launch_max_T=128,
+            **buffers,
+            **kwargs,
         )
 
     assert launch() == "op"
     invalidate(fences)
     assert launch() == "op"
     # The op path fenced the pairing and recorded the launch again.
-    assert launch() == "replayed"
+    assert launch(before_launch=lambda: events.append("before_launch")) == "replayed"
+    assert events == ["before_launch", "replay"]
 
 
 ROWS = 3
@@ -130,6 +142,8 @@ def _staging_backend(monkeypatch):
         quant_method=object(),
         layer_load_balancer=None,
         hidden_size=64,
+        intermediate_size_per_partition=128,
+        expert_size_per_partition=2,
         _launch_buffers={},
         _last_staged_T={},
         _pad_mask=None,

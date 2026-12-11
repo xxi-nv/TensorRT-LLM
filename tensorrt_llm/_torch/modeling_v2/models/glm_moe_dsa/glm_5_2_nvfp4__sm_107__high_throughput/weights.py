@@ -2,13 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.2 checkpoint normalization and target-owned loading."""
 
+from __future__ import annotations
+
 import copy
+from typing import TYPE_CHECKING
 
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.megamoe_weights import MoEWeightsSpec
 
 from ._weight_loader import Glm52WeightLoader
+
+if TYPE_CHECKING:
+    from .ops.moe.megamoe import RubinMegaMoE
+
+
+def moe_weights_spec(experts: RubinMegaMoE) -> MoEWeightsSpec:
+    """Describe the packed routed experts of this layer for checkpoint loading and GMS binding."""
+    return MoEWeightsSpec(
+        experts.hidden_size, experts.intermediate_size_per_partition, experts.compute_slot_count
+    )
 
 
 def normalize_model_config(

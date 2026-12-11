@@ -1,0 +1,460 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Packed NVFP4 operands, staging buffers, and the fused MegaMoE execution boundary."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import List, Optional, Protocol, Tuple
+
+import torch
+import torch.nn.functional as F
+
+
+class _WeightLayout(Protocol):
+    def fingerprint(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class MegaMoECuteDslWeightView:
+    """Bundles the MegaMoE-format weight tensors built by
+    ``NVFP4MegaMoECuteDslMethod.process_weights_after_loading``.
+
+    The kernel reads these as local-only (NOT through symmetric heap);
+    placement is unconstrained CUDA memory. Shapes match the
+    MegaMoE kernel ABI.
+
+    ``fc31_alpha`` / ``fc2_alpha`` / ``fc1_norm_const`` are per-expert
+    NVFP4 scale tensors consumed by the kernel ABI.
+    ``fc31_alpha`` and ``fc2_alpha`` are passed through as the FC1 / FC2
+    per-expert global scales, and ``fc1_norm_const`` is built from each
+    expert's raw ``w2.input_scale`` as the FC1-output / FC2-input NVFP4 quant
+    norm_const in ``NVFP4MegaMoECuteDslMethod.process_weights_after_loading``.
+    """
+
+    # NVFP4 packed bytes, stored natural ``(slots, N, K_bytes)`` with K
+    # (hidden//2 for fc1, intermediate//2 for fc2) innermost / stride-1.
+    # ``uint8`` and ``float4_e2m1fn_x2`` are both 1 byte/element, so the
+    # ``torch.float4_e2m1fn_x2`` re-view is a same-shape dtype reinterpret
+    # (each byte holds 2 packed fp4 along K). The kernel-input prep in the
+    # runner transposes the last two dims to a K-major ``(slots, K_bytes, N)``
+    # VIEW (K stays stride-1) before the kernel call.
+    # Storage shapes registered in ``NVFP4MegaMoECuteDslMethod.create_weights``.
+    fc1_weight: torch.Tensor  # uint8 storage (slots, expand_intermediate, hidden//2)
+    # FP8 atom-swizzled per-slot blocked scale, flattened to 1-D per slot.
+    fc1_weight_sf: torch.Tensor  # uint8 storage (slots, fc1_sf_flat_size)
+    fc2_weight: torch.Tensor  # uint8 storage (slots, hidden, intermediate//2)
+    fc2_weight_sf: torch.Tensor  # uint8 storage (slots, fc2_sf_flat_size)
+    # NVFP4 per-expert scale tensors consumed by the kernel ABI.
+    fc31_alpha: torch.Tensor  # (slots,) fp32; FC1 per-expert global scale
+    fc2_alpha: torch.Tensor  # (slots,) fp32; FC2 per-expert global scale
+    # (slots,) fp32; FC1-output (= FC2-input) NVFP4 quant norm_const, one
+    # reciprocal raw w2.input_scale per local expert slot.
+    fc1_norm_const: torch.Tensor
+    layout: _WeightLayout | None = None
+
+    def kernel_operands(self) -> dict[str, torch.Tensor]:
+        """View the packed bytes as native FP4 and E4M3 without copying them."""
+        return dict(
+            fc1_weight=self.fc1_weight.view(torch.float4_e2m1fn_x2),
+            fc1_weight_sf=self.fc1_weight_sf.view(torch.float8_e4m3fn),
+            fc2_weight=self.fc2_weight.view(torch.float4_e2m1fn_x2),
+            fc2_weight_sf=self.fc2_weight_sf.view(torch.float8_e4m3fn),
+            fc1_alpha=self.fc31_alpha,
+            fc2_alpha=self.fc2_alpha,
+            fc1_norm_const=self.fc1_norm_const,
+        )
+
+
+@dataclass(frozen=True)
+class MegaMoeBuffers:
+    """Unified kernel-ABI view over MegaMoE CuteDSL's user-domain buffers.
+
+    Single-rank and multi-rank execution differ ONLY in where these
+    tensors physically live:
+
+      * ``ep_size == 1``: local CUDA memory; ``peer_offsets == [0]``.
+      * ``ep_size > 1``: peer-mapped symmetric heap regions from
+        ``MegaMoeSymmMemProvider``; ``peer_offsets[r] = peer_base[r] -
+        local_base``.
+
+    ``topk_idx_local`` stays in plain CUDA memory in BOTH paths because
+    the kernel reads it through ``input_topk_idx_buffer[token, slot]``
+    only on the local rank -- peers never call
+    ``peer_rank_ptr_mapper.map`` on it.
+
+    All tensors are sized to ``max_num_tokens`` along the leading
+    dimension so the kernel's compile-time constexpr matches the
+    buffer-time ``max_tokens_per_rank``.
+    """
+
+    activation: torch.Tensor  # (max_T, hidden // 2) uint8 (NVFP4 packed)
+    activation_sf: torch.Tensor  # (max_T, sf_bytes_per_row) uint8 (FP8 SF)
+    topk_weights: torch.Tensor  # (max_T, top_k) float32
+    combine_output: torch.Tensor  # (max_T, top_k, hidden) bf16
+    shared_workspace: torch.Tensor  # (shared_ws_bytes,) uint8
+    peer_offsets: Tuple[int, ...]  # length == world_size; (0,) for single-rank
+    topk_idx_local: torch.Tensor  # (max_T, top_k), int32 on Rubin, otherwise int64
+
+
+def pack_megamoe_nvfp4_scales(
+    raw_sf: torch.Tensor,
+    *,
+    num_slots: int,
+    gate_up_interleave_intermediate: Optional[int],
+    n_pairs: Optional[int],
+    expand_intermediate: int,
+    flat_size: int,
+) -> torch.Tensor:
+    """Build a flattened, blocked-swizzled NVFP4 SF tensor per slot.
+
+    ``gate_up_interleave_intermediate`` and ``n_pairs`` are non-None
+    for the FC1 path (16-atom gate/up interleave is applied first),
+    and None for the FC2 path (no gate/up). The result is padded
+    along the last axis to ``flat_size`` so the registered Parameter
+    shape matches.
+    """
+    device = raw_sf.device
+    # Multi-node EPLB can leave this rank with zero shared-load
+    # experts (``len(local_shared_load_expert_ids) == 0``), so
+    # short-circuit before stacking the per-slot scales.
+    if num_slots == 0:
+        return torch.empty((0, flat_size), dtype=torch.uint8, device=device)
+    sf_cols = raw_sf.shape[-1]  # int32 units
+    if gate_up_interleave_intermediate is not None:
+        # FC1: interleave gate/up at 16-atom granularity along M.
+        inter = gate_up_interleave_intermediate
+        up_sf = raw_sf[:, :inter, :].contiguous()
+        gate_sf = raw_sf[:, inter:, :].contiguous()
+        gate_p = gate_sf.view(num_slots, n_pairs, 16, sf_cols)
+        up_p = up_sf.view(num_slots, n_pairs, 16, sf_cols)
+        interleaved = torch.stack([gate_p, up_p], dim=2).contiguous()
+        raw_sf = interleaved.view(num_slots, expand_intermediate, sf_cols)
+    per_slot: List[torch.Tensor] = []
+    for slot_idx in range(num_slots):
+        sf = raw_sf[slot_idx].view(torch.uint8)
+        rows, cols = sf.shape
+        padded = F.pad(sf, (0, -cols % 4, 0, -rows % 128))
+        # The kernel consumes 128x4 blocks in 32x4x4 atom order.
+        blocked = padded.view((rows + 127) // 128, 4, 32, (cols + 3) // 4, 4)
+        per_slot.append(blocked.permute(0, 3, 2, 1, 4).reshape(-1))
+    stacked = torch.stack(per_slot, dim=0).contiguous()
+    if stacked.shape[-1] == flat_size:
+        return stacked
+    # Pad zero on the tail so the output shape matches the
+    # registered Parameter shape.
+    out = torch.zeros((num_slots, flat_size), dtype=stacked.dtype, device=device)
+    out[:, : stacked.shape[-1]] = stacked
+    return out
+
+
+def pack_megamoe_nvfp4_weights(
+    raw_w3_w1: torch.Tensor,
+    raw_w3_w1_sf: torch.Tensor,
+    raw_w2: torch.Tensor,
+    raw_w2_sf: torch.Tensor,
+    *,
+    num_slots: int,
+    intermediate: int,
+    hidden: int,
+    expand_intermediate: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure helper: run the MegaMoE-format transform pipeline.
+
+    Returns four fresh contiguous tensors on the same device as
+    the inputs (any device, any slot count):
+
+    * ``mega_fc1`` ``(num_slots, expand_intermediate, hidden//2)``
+      uint8 with the 16-atom gate/up interleave along expand_intermediate
+      (K = hidden//2 innermost). The kernel-input prep transposes the
+      last two dims to a K-major ``(slots, hidden//2, expand_intermediate)``
+      VIEW before the kernel call.
+    * ``mega_fc1_sf`` ``(num_slots, fc1_sf_flat_size)`` uint8 --
+      16-atom interleave + per-slot ``to_blocked`` swizzle, padded.
+    * ``mega_fc2`` ``(num_slots, hidden, intermediate//2)`` uint8,
+      byte-equivalent clone of ``raw_w2`` (transposed to a view at
+      kernel-input prep).
+    * ``mega_fc2_sf`` ``(num_slots, fc2_sf_flat_size)`` uint8 --
+      per-slot ``to_blocked`` swizzle, padded.
+
+    Reads only its arguments (no module access); the routed path
+    passes ``module.w3_w1_weight.data`` etc., the EPLB staging
+    path passes ``module.local_shared_w3_w1_tensors`` etc.
+    """
+    from ...kernels.megamoe_scheduler.sami.geometry import BundleLayout
+
+    bundle = BundleLayout.create(
+        hidden=hidden, intermediate=intermediate, expand_intermediate=expand_intermediate
+    )
+    planes = {plane.name: plane for plane in bundle.planes}
+
+    def storage(name: str):
+        view = planes[name].storage
+        if view is None:
+            raise RuntimeError(f"canonical live-weight plane {name!r} has no storage view")
+        return view
+
+    if intermediate % 16 != 0:
+        raise ValueError(
+            f"MegaMoE NVFP4 FC1 transform requires intermediate % 16 == 0"
+            f" (Fc1GateUpInterleave); got intermediate={intermediate}."
+        )
+    expand_intermediate = bundle.expand_intermediate
+    assert expand_intermediate is not None
+    h_bytes = storage("mega_fc1_weight").shape[1]
+    n_pairs = intermediate // 16
+
+    # The parent NVFP4 layout stores raw weight tensors as int64
+    # (16 NVFP4 packed per int64 along the K axis); the MegaMoE
+    # kernel boundary works in uint8 (hidden // 2), so re-view
+    # before slicing if needed.
+    if raw_w3_w1.dtype != torch.uint8:
+        raw_w3_w1 = raw_w3_w1.view(torch.uint8).contiguous()
+    if raw_w2.dtype != torch.uint8:
+        raw_w2 = raw_w2.view(torch.uint8).contiguous()
+
+    # ----- FC1 weight: 16-atom gate/up interleave along M -----
+    # raw_w3_w1 is (num_slots, expand_intermediate, hidden//2) with
+    # [w3 | w1] cat'd along M. Per design: gate = w1, up = w3.
+    # Result pairs gate/up at 16-atom granularity along M:
+    #   [gate[0:16], up[0:16], gate[16:32], up[16:32], ...]
+    up_part = raw_w3_w1[:, :intermediate, :].contiguous()
+    gate_part = raw_w3_w1[:, intermediate:, :].contiguous()
+    gate_p = gate_part.view(num_slots, n_pairs, 16, h_bytes)
+    up_p = up_part.view(num_slots, n_pairs, 16, h_bytes)
+    interleaved = torch.stack([gate_p, up_p], dim=2).contiguous()
+    # Store the natural ``(slots, expand_intermediate, hidden//2)`` layout
+    # (K = hidden//2 innermost / stride-1). The kernel-input prep in
+    # ``mega_moe_cute_dsl`` presents it to the kernel as a ``.transpose(1,
+    # 2)`` view ``(slots, hidden//2, expand_intermediate)`` so the kernel
+    # sees K-major with K stride-1 -- WITHOUT materializing a contiguous
+    # copy (which would move K off the innermost axis and corrupt the GEMM).
+    fc1_storage_shape = (num_slots, *storage("mega_fc1_weight").shape)
+    mega_fc1 = interleaved.view(fc1_storage_shape).contiguous()
+
+    # ----- FC2 weight: byte-equivalent clone -----
+    # ``raw_w2`` is ``(slots, hidden, intermediate//2)`` (N, K_bytes) with
+    # K = intermediate//2 innermost; the kernel-input prep transposes the
+    # last two dims to expose K-major as a view (see fc1 note above).
+    fc2_storage_shape = (num_slots, *storage("mega_fc2_weight").shape)
+    if tuple(raw_w2.shape) != fc2_storage_shape:
+        raise ValueError(
+            "raw FC2 weight does not match canonical storage shape: "
+            f"got {tuple(raw_w2.shape)}, expected {fc2_storage_shape}"
+        )
+    mega_fc2 = raw_w2.detach().clone().contiguous()
+
+    # ----- FC1 weight SF: same 16-atom interleave + to_blocked -----
+    mega_fc1_sf = pack_megamoe_nvfp4_scales(
+        raw_w3_w1_sf,
+        num_slots=num_slots,
+        gate_up_interleave_intermediate=intermediate,
+        n_pairs=n_pairs,
+        expand_intermediate=expand_intermediate,
+        flat_size=storage("mega_fc1_weight_sf").elements_per_slot,
+    )
+
+    # ----- FC2 weight SF: per-slot to_blocked only (no gate/up) -----
+    mega_fc2_sf = pack_megamoe_nvfp4_scales(
+        raw_w2_sf,
+        num_slots=num_slots,
+        gate_up_interleave_intermediate=None,
+        n_pairs=None,
+        expand_intermediate=expand_intermediate,
+        flat_size=storage("mega_fc2_weight_sf").elements_per_slot,
+    )
+
+    return mega_fc1, mega_fc1_sf, mega_fc2, mega_fc2_sf
+
+
+def stage_megamoe_inputs(
+    *,
+    bufs: MegaMoeBuffers,
+    x: torch.Tensor,
+    x_sf: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    stage_activation: bool,
+    stage_weights: bool = True,
+    replica_plan=None,
+    wait_rebalance_routes=None,
+    live_row_word: Optional[torch.Tensor] = None,
+) -> None:
+    """Copy live rows of the user-domain inputs into the kernel's
+    pre-allocated buffers and reset the padded tail. ``stage_activation``
+    and ``stage_weights`` are cleared for what a fused route+quant launch
+    already wrote there; under a replica plan that launch writes the gate
+    weights and both tails too, so only the live rows' slot ids stage.
+
+    Same code for single-rank (writes land in local CUDA) and
+    multi-rank (writes land in symmetric heap regions visible to
+    peers). The buffer source is selected upstream by
+    :meth:`_acquire_buffers`.
+
+    One op stages the routes of the whole bucket: rows ``[0,
+    num_tokens)`` of ``topk_idx_local`` and ``topk_weights`` get the
+    slot ids (widened to the kernel's index dtype) and gate weights,
+    rows ``[num_tokens, max_T)`` get ``-1`` and ``0.0``. The kernel
+    routes every row whose slot id is valid, and the combine writes
+    one cell per ``(token, k in [0, top_k))`` whatever the id, so
+    both tails are rewritten on every launch. The op depends on
+    ``num_tokens`` alone, so a CUDA graph replay resets rows that an
+    eager launch into the same bucket wrote after the capture.
+
+    With ``live_row_word`` (the forward's word, ``moe/live_rows.py``),
+    the op reads it on the device and stages only the leading live
+    rows' routes; the rows of padding requests get ``-1`` and ``0.0``
+    like the tail, so the kernel neither routes nor computes them.
+
+    With a ``replica_plan`` the staging splits around its route wait:
+    the gate weights and both tails before it, the live rows' slot ids
+    (at most ``num_tokens`` rows) after it.
+    """
+    if topk_idx.shape[0] != num_tokens:
+        raise ValueError(
+            f"MegaMoECuteDsl staging got {topk_idx.shape[0]} route rows for {num_tokens} tokens"
+        )
+    if stage_activation and num_tokens > 0:
+        bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
+        bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
+    if replica_plan is None:
+        torch.ops.trtllm.megamoe_stage_routes(
+            topk_idx, topk_weights, bufs.topk_idx_local, bufs.topk_weights, live_row_word
+        )
+        return
+    # A replica plan's HALO-Q kernel rewrites the routes: the gate weights and both tails
+    # stage while it runs, and only the live rows' slot ids wait for its routes.
+    if stage_weights:
+        torch.ops.trtllm.megamoe_stage_routes(
+            topk_idx,
+            topk_weights,
+            bufs.topk_idx_local,
+            bufs.topk_weights,
+            live_row_word,
+            live_ids=False,
+        )
+    wait_rebalance_routes(replica_plan)
+    torch.ops.trtllm.megamoe_stage_routes(
+        topk_idx,
+        topk_weights,
+        bufs.topk_idx_local,
+        bufs.topk_weights,
+        live_row_word,
+        rest=False,
+    )
+
+
+def run_cutedsl_megamoe(
+    *,
+    bufs: MegaMoeBuffers,
+    x: torch.Tensor,
+    x_sf: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    weight_view: MegaMoECuteDslWeightView,
+    num_tokens: int,
+    top_k: int,
+    hidden: int,
+    intermediate: int,
+    local_experts: int,
+    output_dtype: torch.dtype,
+    world_size: int,
+    local_rank: int,
+    launch_max_T: int,
+    launch: Callable,
+    stage_inputs: Callable = stage_megamoe_inputs,
+    direct_inputs_eligible: bool = False,
+    routes_staged: bool = False,
+    activation_staged: bool = False,
+    payload_staged: bool = False,
+    staged: bool = False,
+    replica_plan=None,
+    before_launch=None,
+    live_row_word: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stage one lockstep bucket and run its fused expert collective, including on idle ranks.
+
+    A producer may hand in the complete staged bucket, or just its live rows.
+    Generation tactics may also read exact-sized caller tensors directly. The
+    launcher owns its tactic, primed kernel, stream waits and output reduction.
+    """
+    if staged:
+        activation, activation_sf, ids, weights = x, x_sf, topk_idx, topk_weights
+        using_bucket = True
+    else:
+        direct = (
+            direct_inputs_eligible
+            and x.shape == bufs.activation.shape
+            and x_sf.shape == bufs.activation_sf.shape
+            and x.is_contiguous()
+            and x_sf.is_contiguous()
+        )
+        direct_routes = (
+            direct
+            and topk_idx.shape == topk_weights.shape == (launch_max_T, top_k)
+            and topk_idx.dtype == bufs.topk_idx_local.dtype
+            and topk_weights.dtype == torch.float32
+            and topk_idx.device == topk_weights.device == x.device
+            and topk_idx.is_contiguous()
+            and topk_weights.is_contiguous()
+            and topk_idx.data_ptr() % 16 == topk_weights.data_ptr() % 16 == 0
+        )
+        if routes_staged:
+            if not direct and not activation_staged and num_tokens:
+                bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
+                bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
+        elif not direct_routes:
+            stage_inputs(
+                bufs=bufs,
+                x=x,
+                x_sf=x_sf,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_tokens=num_tokens,
+                top_k=top_k,
+                stage_activation=not direct and not activation_staged,
+                stage_weights=not payload_staged,
+                replica_plan=replica_plan,
+                live_row_word=live_row_word,
+            )
+        activation, activation_sf = (x, x_sf) if direct else (bufs.activation, bufs.activation_sf)
+        ids, weights = (
+            (topk_idx, topk_weights) if direct_routes else (bufs.topk_idx_local, bufs.topk_weights)
+        )
+        using_bucket = not direct
+
+    return launch(
+        activation=activation,
+        activation_sf=activation_sf,
+        topk_idx=ids,
+        topk_weights=weights,
+        weight_view=weight_view,
+        combine_output=bufs.combine_output,
+        shared_workspace=bufs.shared_workspace,
+        world_size=world_size,
+        local_rank=local_rank,
+        top_k=top_k,
+        hidden=hidden,
+        peer_offsets=bufs.peer_offsets,
+        num_tokens=num_tokens,
+        output_dtype=output_dtype,
+        launch_max_T=launch_max_T,
+        replica_plan=replica_plan,
+        staged_inputs=using_bucket,
+        before_launch=before_launch,
+    )

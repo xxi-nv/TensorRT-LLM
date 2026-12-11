@@ -101,9 +101,11 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
+from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_nvfp4 import megamoe_nvfp4
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeBuffers, MegaMoECuteDslWeightView
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     megamoe_activation_sf_bytes_per_row,
 )
@@ -231,29 +233,12 @@ SF_VEC_SIZE = 16
 COMBINE_FORMAT = "bf16"
 #: Largest top-k the kernel is run at.
 MAX_TOP_K = 16
-#: FC1 rows are stored as alternating groups of this many gate rows and up rows.
-FC1_GATE_UP_INTERLEAVE = 16
 #: Rungs of the per-rank token bucket ladder, by architecture (each rung is one compiled kernel).
 BUCKET_RUNGS_RUBIN = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 BUCKET_RUNGS_BLACKWELL = (256, 1024, 4096)
 
 # Ladders whose buckets have been primed in this process, by layout.
 _PRIMED_LADDERS: set = set()
-
-
-def _align_up(value: int, alignment: int) -> int:
-    return (value + alignment - 1) // alignment * alignment
-
-
-def fc1_sf_elements(hidden_size: int, intermediate_size: int) -> int:
-    """E4M3 block scales of one expert's FC1 in the kernel's blocked layout (rows padded to 128,
-    scale columns to 4)."""
-    return _align_up(2 * intermediate_size, 128) * _align_up(hidden_size // SF_VEC_SIZE, 4)
-
-
-def fc2_sf_elements(hidden_size: int, intermediate_size: int) -> int:
-    """E4M3 block scales of one expert's FC2 in the kernel's blocked layout."""
-    return _align_up(hidden_size, 128) * _align_up(intermediate_size // SF_VEC_SIZE, 4)
 
 
 def resolve_buckets(max_num_tokens: int) -> List[int]:
@@ -267,38 +252,6 @@ def resolve_buckets(max_num_tokens: int) -> List[int]:
     buckets = {b for b in rungs if b < full}
     buckets.add(full)
     return sorted(buckets)
-
-
-def interleave_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """One expert's FC1 rows in the kernel's order: ``[gate[0:16], up[0:16], gate[16:32], ...]``
-    (``gate`` = w1, ``up`` = w3, ``[I, C]`` each; weights and their block scales alike)."""
-    rows, cols = gate.shape
-    pairs = rows // FC1_GATE_UP_INTERLEAVE
-    return torch.stack(
-        [
-            gate.reshape(pairs, FC1_GATE_UP_INTERLEAVE, cols),
-            up.reshape(pairs, FC1_GATE_UP_INTERLEAVE, cols),
-        ],
-        dim=1,
-    ).reshape(2 * rows, cols)
-
-
-def blocked_block_scales(sf: torch.Tensor, flat_size: int) -> torch.Tensor:
-    """One expert's linear E4M3 block scales (``uint8 [rows, cols]``) in the kernel's blocked
-    layout, flattened: zero-padded to 128 rows and 4 columns, then each 128x4 block in 32x4x4 atom
-    order, zero-padded at the end to ``flat_size``."""
-    rows, cols = sf.shape
-    padded = F.pad(sf, (0, -cols % 4, 0, -rows % 128))
-    blocked = (
-        padded.view((rows + 127) // 128, 4, 32, (cols + 3) // 4, 4)
-        .permute(0, 3, 2, 1, 4)
-        .reshape(-1)
-    )
-    if blocked.numel() == flat_size:
-        return blocked
-    out = torch.zeros(flat_size, dtype=blocked.dtype, device=blocked.device)
-    out[: blocked.numel()] = blocked
-    return out
 
 
 def _as_nvfp4(t: torch.Tensor) -> torch.Tensor:
@@ -330,237 +283,6 @@ def _resolve_ep_process_group(mapping: Mapping, ep_size: int):
         f"Kimi K3 MegaMoE: the mapping has no EP process group and EP ({ep_size}) is not the "
         f"whole world ({dist.get_world_size()})"
     )
-
-
-class K3MegaMoeNvfp4Experts(nn.Module):
-    """One MoE layer's NVFP4 routed experts on this rank, in the MegaMoE kernel's layout.
-
-    Holds experts ``[slot_start, slot_end)`` (``num_experts / ep_size`` contiguous experts;
-    ``E`` below), ``H`` = hidden size, ``I`` = intermediate size:
-
-    * ``mega_fc1_weight`` ``uint8 [E, 2 I, H / 2]``: packed E2M1 FC1 rows, gate (w1) and up (w3)
-      interleaved in groups of 16 (:func:`interleave_gate_up`); ``mega_fc1_weight_sf``
-      ``uint8 [E, align128(2 I) * align4(H / 16)]``: their E4M3 block scales, same row order,
-      blocked (:func:`blocked_block_scales`).
-    * ``mega_fc2_weight`` ``uint8 [E, H, I / 2]`` (the checkpoint bytes) and ``mega_fc2_weight_sf``
-      ``uint8 [E, align128(H) * align4(I / 16)]`` (blocked).
-    * ``fc31_input_scale``: the reciprocal of the largest checkpoint ``w1.input_scale`` of the
-      rank's experts, the global scale ``x`` is quantized with; ``fc2_input_scale`` likewise for
-      ``w2`` (not read by the kernel).
-    * ``fc31_alpha`` ``[E]``: ``w1.weight_scale_2 / fc31_input_scale``; ``fc2_alpha`` ``[E]``:
-      ``w2.weight_scale_2 * w2.input_scale``; ``fc1_norm_const`` ``[E]``: ``1 / w2.input_scale``,
-      the global scale of the kernel's FP4 requantization of each expert's FC1 output.
-
-    The checkpoint streams in expert by expert (:meth:`load_expert`, from any thread once
-    :meth:`prepare_streaming_load` ran); :meth:`finalize` runs once the rank's last expert is in.
-    """
-
-    def __init__(
-        self,
-        *,
-        num_experts: int,
-        hidden_size: int,
-        intermediate_size: int,
-        ep_size: int,
-        ep_rank: int,
-    ) -> None:
-        super().__init__()
-        if num_experts % ep_size != 0:
-            raise ValueError(f"{num_experts} experts do not split evenly over {ep_size} EP ranks")
-        if hidden_size <= 0 or hidden_size % 64 != 0:
-            raise ValueError(f"hidden_size {hidden_size} must be a positive multiple of 64")
-        if intermediate_size <= 0 or intermediate_size % 64 != 0:
-            raise ValueError(
-                f"intermediate_size {intermediate_size} must be a positive multiple of 64"
-            )
-        self.num_experts = num_experts
-        self.hidden_size = hidden_size
-        self.intermediate_size_per_partition = intermediate_size
-        self.expand_intermediate_size_per_partition = 2 * intermediate_size
-        self.ep_size, self.ep_rank = ep_size, ep_rank
-        self.scaling_vector_size = SF_VEC_SIZE
-        per_rank = num_experts // ep_size
-        self.num_slots = num_experts
-        self.expert_size_per_partition = per_rank
-        self.slot_start = ep_rank * per_rank
-        self.slot_end = self.slot_start + per_rank
-        self.initial_local_expert_ids = list(range(self.slot_start, self.slot_end))
-        self.initial_global_assignments = list(range(num_experts))
-        self._staged: Optional[Dict] = None
-        self._streamed_expert_slots: set = set()
-        self._weights_created = False
-
-    def create_weights(self) -> None:
-        """Create the parameters (once; on the current default device)."""
-        if self._weights_created:
-            return
-        e = self.expert_size_per_partition
-        h, i = self.hidden_size, self.intermediate_size_per_partition
-
-        def param(tensor: torch.Tensor) -> nn.Parameter:
-            return nn.Parameter(tensor, requires_grad=False)
-
-        self.mega_fc1_weight = param(torch.empty((e, 2 * i, h // 2), dtype=torch.uint8))
-        self.mega_fc1_weight_sf = param(torch.empty((e, fc1_sf_elements(h, i)), dtype=torch.uint8))
-        self.mega_fc2_weight = param(torch.empty((e, h, i // 2), dtype=torch.uint8))
-        self.mega_fc2_weight_sf = param(torch.empty((e, fc2_sf_elements(h, i)), dtype=torch.uint8))
-        self.fc31_input_scale = param(torch.tensor(1.0, dtype=torch.float32))
-        self.fc2_input_scale = param(torch.tensor(1.0, dtype=torch.float32))
-        self.fc31_alpha = param(torch.ones(e, dtype=torch.float32))
-        self.fc2_alpha = param(torch.ones(e, dtype=torch.float32))
-        self.fc1_norm_const = param(torch.ones(e, dtype=torch.float32))
-        self._weights_created = True
-
-    # ------------------------------------------------------------------
-    # Loading: expert by expert, then one finalize per layer.
-    # ------------------------------------------------------------------
-    def prepare_streaming_load(self) -> None:
-        """Create the per-layer staging the loader threads fill (before any of them runs)."""
-        self._staged = {"input_scales": {}, "weight_scale_2": {}}
-        self._streamed_expert_slots = set()
-
-    def load_expert(
-        self,
-        *,
-        global_expert_id: int,
-        local_slot_id: int,
-        w1_weight: torch.Tensor,
-        w1_weight_scale: torch.Tensor,
-        w1_weight_scale_2: torch.Tensor,
-        w1_input_scale: torch.Tensor,
-        w2_weight: torch.Tensor,
-        w2_weight_scale: torch.Tensor,
-        w2_weight_scale_2: torch.Tensor,
-        w2_input_scale: torch.Tensor,
-        w3_weight: torch.Tensor,
-        w3_weight_scale: torch.Tensor,
-        w3_weight_scale_2: torch.Tensor,
-        w3_input_scale: torch.Tensor,
-    ) -> None:
-        """Load one checkpoint expert (packed E2M1 ``uint8`` weights, E4M3 block scales, FP32
-        global scales) into ``local_slot_id``, directly in the kernel's layout; the global scales
-        are kept for :meth:`finalize`."""
-        if not 0 <= local_slot_id < self.expert_size_per_partition:
-            raise IndexError(
-                f"local_slot_id={local_slot_id} is outside [0, {self.expert_size_per_partition})"
-            )
-        if global_expert_id != self.initial_local_expert_ids[local_slot_id]:
-            raise ValueError(
-                f"local slot {local_slot_id} holds expert "
-                f"{self.initial_local_expert_ids[local_slot_id]}, got {global_expert_id}"
-            )
-        if self._staged is None:
-            raise RuntimeError("prepare_streaming_load() must run before load_expert()")
-        if local_slot_id in self._streamed_expert_slots:
-            raise ValueError(f"NVFP4 local slot {local_slot_id} was loaded twice")
-        h, i = self.hidden_size, self.intermediate_size_per_partition
-        device = self.mega_fc1_weight.device
-
-        def take(t: torch.Tensor, name: str, shape: Tuple[int, int], weight: bool) -> torch.Tensor:
-            if weight and t.dtype != torch.uint8:
-                raise TypeError(f"{name} must hold packed NVFP4 uint8, got {t.dtype}")
-            if not weight and t.element_size() != 1:
-                raise TypeError(f"{name} must hold one-byte E4M3 block scales, got {t.dtype}")
-            if tuple(t.shape) != shape:
-                raise ValueError(f"{name} has shape {tuple(t.shape)}, expected {shape}")
-            return t.to(device).contiguous().view(torch.uint8)
-
-        w1 = take(w1_weight, "w1_weight", (i, h // 2), True)
-        w3 = take(w3_weight, "w3_weight", (i, h // 2), True)
-        w2 = take(w2_weight, "w2_weight", (h, i // 2), True)
-        w1_sf = take(w1_weight_scale, "w1_weight_scale", (i, h // SF_VEC_SIZE), False)
-        w3_sf = take(w3_weight_scale, "w3_weight_scale", (i, h // SF_VEC_SIZE), False)
-        w2_sf = take(w2_weight_scale, "w2_weight_scale", (h, i // SF_VEC_SIZE), False)
-
-        self.mega_fc1_weight.data[local_slot_id].copy_(interleave_gate_up(w1, w3))
-        self.mega_fc2_weight.data[local_slot_id].copy_(w2)
-        self.mega_fc1_weight_sf.data[local_slot_id].copy_(
-            blocked_block_scales(interleave_gate_up(w1_sf, w3_sf), self.mega_fc1_weight_sf.shape[1])
-        )
-        self.mega_fc2_weight_sf.data[local_slot_id].copy_(
-            blocked_block_scales(w2_sf, self.mega_fc2_weight_sf.shape[1])
-        )
-
-        self._staged["weight_scale_2"][local_slot_id] = {
-            "w1": w1_weight_scale_2,
-            "w3": w3_weight_scale_2,
-            "w2": w2_weight_scale_2,
-        }
-        self._staged["input_scales"][global_expert_id] = {
-            "w1": w1_input_scale[...].reshape([]),
-            "w3": w3_input_scale[...].reshape([]),
-            "w2": w2_input_scale[...].reshape([]),
-        }
-        self._streamed_expert_slots.add(local_slot_id)
-
-    def loaded_slots(self) -> set:
-        return self._streamed_expert_slots
-
-    def finalize(self) -> None:
-        """After the last expert of the layer: the global input scales, the per-expert alphas and
-        ``fc1_norm_const``."""
-        staged, self._staged = self._staged, None
-        if staged is None:
-            return
-        missing = sorted(set(range(self.expert_size_per_partition)) - self._streamed_expert_slots)
-        if missing:
-            raise RuntimeError(
-                f"Kimi K3 MegaMoE finalize with local slots {missing[:10]} never loaded"
-            )
-        input_scales = staged["input_scales"]
-
-        norm_const = self.fc1_norm_const.data
-        norm_const.copy_(
-            torch.stack(
-                [
-                    input_scales[e]["w2"]
-                    .to(device=norm_const.device, dtype=torch.float32)
-                    .reciprocal()
-                    for e in self.initial_local_expert_ids
-                ]
-            )
-        )
-
-        fc31_values, fc2_values = [], []
-        for expert_id, entry in input_scales.items():
-            assert torch.allclose(entry["w1"], entry["w3"]), (
-                f"Expert {expert_id}: w1_input_scale != w3_input_scale"
-            )
-            fc31_values.append(entry["w1"])
-            fc2_values.append(entry["w2"])
-        self.fc31_input_scale.data.copy_(torch.stack(fc31_values).max().reciprocal())
-        self.fc2_input_scale.data.copy_(torch.stack(fc2_values).max().reciprocal())
-
-        fc31_input_scale = self.fc31_input_scale.data
-        for slot, scales in staged["weight_scale_2"].items():
-            w1_ws2, w3_ws2 = scales["w1"], scales["w3"]
-            if not torch.allclose(w1_ws2, w3_ws2):
-                logger.warning(
-                    f"w1_weight_scale_2 != w3_weight_scale_2 ({w1_ws2} != {w3_ws2}), "
-                    "selecting the larger value. Accuracy may be affected."
-                )
-                w1_ws2 = torch.max(w1_ws2, w3_ws2)
-            gate_ws2 = 1.0 / w1_ws2[...].reshape([])
-            self.fc31_alpha.data[slot].copy_(1.0 / (fc31_input_scale * gate_ws2))
-            expert_id = self.initial_local_expert_ids[slot]
-            fc2_input_scale = (
-                input_scales[expert_id]["w2"][...].reshape([]).to(dtype=torch.float32).reciprocal()
-            )
-            w2_ws2 = 1.0 / scales["w2"][...].reshape([])
-            self.fc2_alpha.data[slot].copy_(1.0 / (fc2_input_scale * w2_ws2))
-
-
-class _LaunchBuffers(NamedTuple):
-    """One bucket's kernel buffers: the symmetric regions (peer-mapped through ``peer_offsets``)
-    and this module's local ``topk_idx`` staging."""
-
-    activation: torch.Tensor  # uint8 [max_T, H / 2]
-    activation_sf: torch.Tensor  # uint8 [max_T, sf bytes per row]
-    topk_weights: torch.Tensor  # fp32 [max_T, top_k]
-    combine_output: torch.Tensor  # bf16 [max_T, 1, H]
-    shared_workspace: torch.Tensor  # uint8
-    peer_offsets: Tuple[int, ...]
-    topk_idx: torch.Tensor  # [max_T, top_k], int32 on Rubin, int64 on Blackwell
 
 
 class K3MegaMoE(nn.Module):
@@ -641,10 +363,9 @@ class K3MegaMoE(nn.Module):
         self._direct_input_buckets: set = set()
         # (bucket, inference mode) -> buffers; views made under inference mode cannot be updated
         # in place outside it.
-        self._launch_buffers: Dict[Tuple[int, bool], _LaunchBuffers] = {}
-        # bucket -> topk_idx staging, and the live rows its last staging wrote.
+        self._launch_buffers: Dict[Tuple[int, bool], MegaMoeBuffers] = {}
+        # Bucket-local route IDs stay in ordinary device memory.
         self._topk_idx_staging: Dict[int, torch.Tensor] = {}
-        self._last_staged_rows: Dict[int, int] = {}
         # Cute views of this module's weights and topk_idx staging, reused across launches.
         self._cute_weight_cache: Dict = {}
         self._weights_created = False
@@ -661,6 +382,11 @@ class K3MegaMoE(nn.Module):
             )
         if not skip_create_weights_in_init:
             self.create_weights()
+
+    def checkpoint_blocked_reason(self) -> Optional[str]:
+        if self._symm_providers:
+            return "Kimi K3 MegaMoE cannot checkpoint its peer-mapped symmetric workspace"
+        return None
 
     @property
     def buckets(self) -> List[int]:
@@ -787,8 +513,8 @@ class K3MegaMoE(nn.Module):
                 )
             ids = _leading_rows(routing.token_selected_experts, num_tokens)
             scales = _leading_rows(routing.token_final_scales, num_tokens)
-            if ids.dtype != torch.int32:
-                ids = ids.to(torch.int32)
+            if ids.dtype != torch.int32 or not ids.is_contiguous():
+                ids = ids.to(torch.int32).contiguous()
             if scales.dtype != torch.float32 or not scales.is_contiguous():
                 scales = scales.to(torch.float32).contiguous()
         else:
@@ -846,44 +572,42 @@ class K3MegaMoE(nn.Module):
             self._prime_ladder(max_t, device, output_dtype)
 
         bufs = self._acquire_buffers(max_t, device)
-        direct_inputs = (
-            num_tokens == max_t
-            and max_t in self._direct_input_buckets
-            and x_fp4.shape == bufs.activation.shape
-            and x_sf.shape == bufs.activation_sf.shape
-            and x_fp4.is_contiguous()
-            and x_sf.is_contiguous()
-        )
-        direct_routing = (
-            direct_inputs
-            and topk_idx.shape == (max_t, self.top_k)
-            and topk_weights.shape == (max_t, self.top_k)
-            and topk_idx.dtype == self._topk_idx_dtype
-            and topk_weights.dtype == torch.float32
-            and topk_idx.device == device
-            and topk_weights.device == device
-            and topk_idx.is_contiguous()
-            and topk_weights.is_contiguous()
-            and topk_idx.data_ptr() % 16 == 0
-            and topk_weights.data_ptr() % 16 == 0
-        )
-        if not direct_routing:
-            self._stage_inputs(
-                bufs, x_fp4, x_sf, topk_idx, topk_weights, num_tokens, not direct_inputs
-            )
-        return self._launch(
-            bufs,
-            activation=x_fp4 if direct_inputs else bufs.activation,
-            activation_sf=x_sf if direct_inputs else bufs.activation_sf,
-            topk_idx=topk_idx if direct_routing else bufs.topk_idx,
-            topk_weights=topk_weights if direct_routing else bufs.topk_weights[:, : self.top_k],
-            num_tokens=num_tokens,
-            max_t=max_t,
-            output_dtype=output_dtype,
-            staged_inputs=not direct_inputs,
+        return self._run_bucket(
+            bufs, x_fp4, x_sf, topk_idx, topk_weights, num_tokens, max_t, output_dtype
         )
 
-    def _acquire_buffers(self, max_t: int, device: torch.device) -> _LaunchBuffers:
+    def _run_bucket(
+        self,
+        bufs: MegaMoeBuffers,
+        x: torch.Tensor,
+        x_sf: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        num_tokens: int,
+        max_t: int,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return megamoe_nvfp4(
+            bufs=bufs,
+            x=x,
+            x_sf=x_sf,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            weight_view=self.backend.weight_view,
+            num_tokens=num_tokens,
+            top_k=self.top_k,
+            hidden=self.hidden_size,
+            intermediate=self.intermediate_size,
+            local_experts=self.backend.expert_size_per_partition,
+            output_dtype=output_dtype,
+            world_size=self.ep_size,
+            local_rank=self.ep_rank,
+            launch_max_T=max_t,
+            direct_inputs_eligible=(num_tokens == max_t and max_t in self._direct_input_buckets),
+            launch=self._launch,
+        )
+
+    def _acquire_buffers(self, max_t: int, device: torch.device) -> MegaMoeBuffers:
         key = (max_t, torch.is_inference_mode_enabled())
         bufs = self._launch_buffers.get(key)
         if bufs is None:
@@ -895,70 +619,48 @@ class K3MegaMoE(nn.Module):
                 )
                 self._topk_idx_staging[max_t] = topk_idx
             regions = self._symm_providers[max_t].get_regions()
-            bufs = _LaunchBuffers(
+            bufs = MegaMoeBuffers(
                 activation=regions.activation,
                 activation_sf=regions.activation_sf,
                 topk_weights=regions.topk_weights,
                 combine_output=regions.combine_output,
                 shared_workspace=regions.shared_workspace,
                 peer_offsets=regions.peer_offsets,
-                topk_idx=topk_idx,
+                topk_idx_local=topk_idx,
             )
             self._launch_buffers[key] = bufs
         return bufs
 
-    def _stage_inputs(
-        self,
-        bufs: _LaunchBuffers,
-        x_fp4: Optional[torch.Tensor],
-        x_sf: Optional[torch.Tensor],
-        topk_idx: Optional[torch.Tensor],
-        topk_weights: Optional[torch.Tensor],
-        num_tokens: int,
-        stage_activation: bool,
-    ) -> None:
-        """Copy the live rows into the bucket's buffers; ``topk_idx`` is ``-1`` and
-        ``topk_weights`` 0 on every other row (the combine reads a weight for every
-        ``(token, k)``)."""
-        max_t = bufs.topk_idx.shape[0]
-        last = self._last_staged_rows.get(max_t)
-        if last is not None and last > num_tokens:
-            bufs.topk_idx[num_tokens:last].fill_(-1)
-        if num_tokens > 0:
-            if stage_activation:
-                bufs.activation[:num_tokens].copy_(x_fp4.view(torch.uint8), non_blocking=True)
-                bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
-            bufs.topk_weights[:num_tokens, : self.top_k].copy_(topk_weights, non_blocking=True)
-        if num_tokens < max_t:
-            bufs.topk_weights[num_tokens:max_t, : self.top_k].zero_()
-        if num_tokens > 0:
-            bufs.topk_idx[:num_tokens].copy_(topk_idx, non_blocking=True)
-        self._last_staged_rows[max_t] = num_tokens
-
     def _launch(
         self,
-        bufs: _LaunchBuffers,
         *,
         activation: torch.Tensor,
         activation_sf: torch.Tensor,
         topk_idx: torch.Tensor,
         topk_weights: torch.Tensor,
+        weight_view: MegaMoECuteDslWeightView,
+        combine_output: torch.Tensor,
+        shared_workspace: torch.Tensor,
+        world_size: int,
+        local_rank: int,
+        top_k: int,
+        hidden: int,
+        peer_offsets: tuple[int, ...],
         num_tokens: int,
-        max_t: int,
         output_dtype: torch.dtype,
-        staged_inputs: bool,
+        launch_max_T: int,
+        replica_plan=None,
+        staged_inputs: bool = False,
+        before_launch=None,
     ) -> torch.Tensor:
-        """The kernel on ``max_t``'s buffers; ``staged_inputs``: the inputs are those buffers,
-        whose cute views the bucket's provider keeps."""
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
             run_cute_dsl_megamoe_nvfp4_blackwell,
             set_active_megamoe_cute_buffer_cache,
             set_active_megamoe_cute_weight_cache,
         )
 
-        b = self.backend
         set_active_megamoe_cute_weight_cache(self._cute_weight_cache)
-        provider = self._symm_providers.get(max_t) if staged_inputs else None
+        provider = self._symm_providers.get(launch_max_T) if staged_inputs else None
         set_active_megamoe_cute_buffer_cache(provider.cute_views if provider is not None else None)
         try:
             run_cute_dsl_megamoe_nvfp4_blackwell(
@@ -966,24 +668,18 @@ class K3MegaMoE(nn.Module):
                 activation_sf=_as_fp8_sf(activation_sf),
                 topk_idx=topk_idx,
                 topk_weights=topk_weights,
-                fc1_weight=_as_nvfp4(b.mega_fc1_weight),
-                fc1_weight_sf=_as_fp8_sf(b.mega_fc1_weight_sf),
-                fc2_weight=_as_nvfp4(b.mega_fc2_weight),
-                fc2_weight_sf=_as_fp8_sf(b.mega_fc2_weight_sf),
-                fc1_alpha=b.fc31_alpha,
-                fc2_alpha=b.fc2_alpha,
-                fc1_norm_const=b.fc1_norm_const,
-                combine_output=bufs.combine_output,
-                shared_workspace=bufs.shared_workspace,
-                world_size=self.ep_size,
-                local_rank=self.ep_rank,
-                num_topk=self.top_k,
-                num_experts_per_rank=b.expert_size_per_partition,
-                hidden_size=self.hidden_size,
+                **weight_view.kernel_operands(),
+                combine_output=combine_output,
+                shared_workspace=shared_workspace,
+                world_size=world_size,
+                local_rank=local_rank,
+                num_topk=top_k,
+                num_experts_per_rank=self.backend.expert_size_per_partition,
+                hidden_size=hidden,
                 intermediate_size_per_partition=self.intermediate_size,
                 expand_intermediate_size_per_partition=2 * self.intermediate_size,
-                max_tokens_per_rank=int(max_t),
-                peer_offsets=bufs.peer_offsets,
+                max_tokens_per_rank=launch_max_T,
+                peer_offsets=peer_offsets,
                 apply_topk_in_fc1=False,
                 gate_up_clamp=None,
                 swiglu_alpha=None,
@@ -1003,9 +699,9 @@ class K3MegaMoE(nn.Module):
             set_active_megamoe_cute_buffer_cache(None)
         if num_tokens == 0:
             return torch.empty(
-                (0, self.hidden_size), dtype=output_dtype, device=bufs.combine_output.device
+                (0, self.hidden_size), dtype=output_dtype, device=combine_output.device
             )
-        return bufs.combine_output[:num_tokens].squeeze(1).to(output_dtype)
+        return combine_output[:num_tokens].squeeze(1).to(output_dtype)
 
     def _prime_ladder(self, live_t: int, device: torch.device, output_dtype: torch.dtype) -> None:
         """Launch every other bucket once with zero tokens (once per process and layout), so no
@@ -1032,17 +728,15 @@ class K3MegaMoE(nn.Module):
             if max_t == live_t:
                 continue
             bufs = self._acquire_buffers(max_t, device)
-            self._stage_inputs(bufs, None, None, None, None, 0, False)
-            self._launch(
+            self._run_bucket(
                 bufs,
-                activation=bufs.activation,
-                activation_sf=bufs.activation_sf,
-                topk_idx=bufs.topk_idx,
-                topk_weights=bufs.topk_weights[:, : self.top_k],
-                num_tokens=0,
-                max_t=max_t,
-                output_dtype=output_dtype,
-                staged_inputs=False,
+                bufs.activation[:0],
+                bufs.activation_sf[:0],
+                bufs.topk_idx_local[:0],
+                bufs.topk_weights[:0],
+                0,
+                max_t,
+                output_dtype,
             )
             primed.append(max_t)
         _PRIMED_LADDERS.add(key)
@@ -1055,10 +749,6 @@ __all__ = [
     "BUCKET_RUNGS_RUBIN",
     "K3MegaMoE",
     "K3MegaMoeNvfp4Experts",
-    "blocked_block_scales",
-    "fc1_sf_elements",
-    "fc2_sf_elements",
-    "interleave_gate_up",
     "resolve_buckets",
 ]
 
@@ -5453,7 +5143,11 @@ class KimiK3DefaultModelingV2(DecoderModel):
 
 
 # The weight mixins: weights.py imports the blocks above from this module.
-from .weights import KimiK3DefaultTextWeights, KimiK3DefaultWeights  # noqa: E402
+from .weights import (  # noqa: E402
+    K3MegaMoeNvfp4Experts,
+    KimiK3DefaultTextWeights,
+    KimiK3DefaultWeights,
+)
 
 
 class KimiK3DefaultForCausalLM(
