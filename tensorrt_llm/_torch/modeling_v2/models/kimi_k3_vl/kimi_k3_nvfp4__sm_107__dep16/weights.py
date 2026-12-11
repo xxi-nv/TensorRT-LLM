@@ -36,7 +36,6 @@ from torch import nn
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.megamoe_weights import (
     MoEWeightsSpec as MegaMoEWeightsSpec,
 )
-from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import pack_megamoe_nvfp4_weights
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
@@ -94,7 +93,7 @@ class MoEWeightsSpec(MegaMoEWeightsSpec):
     ) -> None:
         # The shared packer consumes [up | gate] slots. Keep at most one slot of
         # checkpoint weights per loader thread alive while filling the registered rows.
-        fc1, fc1_sf, fc2, fc2_sf = pack_megamoe_nvfp4_weights(
+        fc1, fc1_sf, fc2, fc2_sf = self.pack_weights(
             torch.cat((w3, w1)).unsqueeze(0),
             torch.cat((w3_sf, w1_sf)).unsqueeze(0),
             w2.unsqueeze(0),

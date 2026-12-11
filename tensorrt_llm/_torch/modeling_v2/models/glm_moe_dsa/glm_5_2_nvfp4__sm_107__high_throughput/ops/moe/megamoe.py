@@ -17,7 +17,6 @@ from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
     _MEGAMOE_PRIME_LADDER,
-    _MEGAMOE_PRIMED_LADDERS,
     MegaMoECuteDsl,
     MegaMoeCuteDslUnavailable,
     _as_fp8_sf,
@@ -327,7 +326,7 @@ class RubinMegaMoE(MegaMoECuteDsl):
                     hidden=kwargs["hidden"],
                     device=kwargs["device"],
                     output_dtype=kwargs["output_dtype"],
-                    primed_ladders=_MEGAMOE_PRIMED_LADDERS,
+                    primed_ladders=self._symm_provider.primed_ladders,
                 )
             bufs = self._acquire_buffers(
                 top_k=kwargs["top_k"],

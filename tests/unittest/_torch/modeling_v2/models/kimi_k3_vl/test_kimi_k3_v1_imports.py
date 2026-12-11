@@ -131,7 +131,7 @@ RUNTIME_INTERFACE_HOMES: Dict[str, str] = {
 #: Kernels under ``_torch/moe/`` (not the fused MoE layer): module -> (symbols, reason).
 MOE_KERNELS: Dict[str, Tuple[object, str]] = {
     "tensorrt_llm._torch.moe.core.mega_moe.cutedsl": (
-        {"MegaMoECuteDslWeightView", "MegaMoeBuffers", "pack_megamoe_nvfp4_weights"},
+        {"MegaMoECuteDslWeightView", "MegaMoeBuffers"},
         "the shared MegaMoE kernel operands, storage and production weight packer",
     ),
     "tensorrt_llm._torch.moe.kernels.rubin": (

@@ -238,7 +238,6 @@ BUCKET_RUNGS_RUBIN = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 BUCKET_RUNGS_BLACKWELL = (256, 1024, 4096)
 
 # Ladders whose buckets have been primed in this process, by layout.
-_PRIMED_LADDERS: set = set()
 
 
 def resolve_buckets(max_num_tokens: int) -> List[int]:
@@ -721,7 +720,8 @@ class K3MegaMoE(nn.Module):
             str(device),
             output_dtype,
         )
-        if key in _PRIMED_LADDERS:
+        primed_ladders = self._symm_providers[self._buckets[-1]].primed_ladders
+        if key in primed_ladders:
             return
         primed = []
         for max_t in self._buckets:
@@ -739,7 +739,7 @@ class K3MegaMoE(nn.Module):
                 output_dtype,
             )
             primed.append(max_t)
-        _PRIMED_LADDERS.add(key)
+        primed_ladders.add(key)
         if self.ep_rank == 0:
             logger.debug("[K3MegaMoE] bucket priming complete: count=%s", len(primed))
 

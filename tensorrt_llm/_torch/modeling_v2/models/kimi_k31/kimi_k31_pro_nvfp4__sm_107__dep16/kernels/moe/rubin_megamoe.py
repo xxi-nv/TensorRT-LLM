@@ -31,6 +31,7 @@ MegaMoE quant method builds); the block scales are viewed flat per expert.
 from __future__ import annotations
 
 import time
+import weakref
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 import torch
@@ -43,7 +44,7 @@ SM107_RUNGS = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
 TOPK_DTYPE = torch.int32
 
 # Buckets already primed in this process, by the workspace's first symmetric buffer.
-_PRIMED: set = set()
+_PRIMED = weakref.WeakSet()
 
 
 class MegaMoeBucket(NamedTuple):
@@ -347,7 +348,7 @@ def _prime(ws: MegaMoeWorkspace, live: MegaMoeBucket, experts: tuple) -> None:
     Runs in the first tuning pass, once per process and workspace (the bucket that pass runs live
     is left out); the buckets and their order are the same on every rank.
     """
-    key = int(ws.buckets[0].shared_workspace.data_ptr())
+    key = ws.buckets[0].shared_workspace.untyped_storage()
     if key in _PRIMED:
         return
     t0 = time.perf_counter()

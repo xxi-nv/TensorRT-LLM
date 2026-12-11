@@ -486,7 +486,7 @@ def test_mpi_worker_retries_symm_release_before_destroying_process_group():
                 "mpi_rank": lambda: 0,
                 "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
                 "sys": sys,
-                "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
+                "_release_megamoe_symm_buffers": release_symm_buffer_cache,
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -568,7 +568,7 @@ def test_mpi_worker_peer_cleanup_failure_blocks_later_collectives():
                 "mpi_rank": lambda: 0,
                 "mpi_comm": lambda: Comm(),
                 "sys": sys,
-                "_MEGA_MOE_DEEPGEMM_MODULE": "missing_peer_failure_megamoe",
+                "_release_megamoe_symm_buffers": lambda: None,
                 "gc": SimpleNamespace(collect=lambda: events.append("gc")),
             },
         )
@@ -638,7 +638,7 @@ def test_mpi_worker_background_error_keeps_shutdown_committed(monkeypatch):
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_background_error_megamoe",
+            "_release_megamoe_symm_buffers": lambda: None,
             "gc": SimpleNamespace(collect=lambda: None),
         },
     )
@@ -699,7 +699,7 @@ def test_mpi_worker_without_per_layer_eplb_keeps_best_effort_teardown(monkeypatc
             "mpi_rank": lambda: 0,
             "mpi_comm": no_collectives,
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": module_name,
+            "_release_megamoe_symm_buffers": release_symm_buffer_cache,
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )
@@ -794,7 +794,7 @@ def test_mpi_worker_teardown_frees_engine_before_empty_cache(
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_teardown_gc_megamoe",
+            "_release_megamoe_symm_buffers": lambda: None,
             "gc": gc,
         },
     )

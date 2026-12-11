@@ -766,7 +766,7 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
     # Weight lifecycle
     # ------------------------------------------------------------------
     def checkpoint_blocked_reason(self) -> Optional[str]:
-        if self._symm_buffer is not None:
+        if self.ep_size > 1 and self._symm_buffer is not None:
             return "DeepGEMM MegaMoE cannot restore its symmetric workspace mappings"
         return None
 

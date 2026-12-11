@@ -34,6 +34,8 @@ from tensorrt_llm._torch.moe.core.deepgemm_fp8_block_scales import \
     resmooth_and_transform_fp8_scale
 from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
     pack_megamoe_nvfp4_scales, pack_megamoe_nvfp4_weights)
+from tensorrt_llm._torch.moe.core.mega_moe.deepgemm import \
+    pack_deepgemm_megamoe_weights
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
@@ -8068,16 +8070,6 @@ def _import_deep_gemm():
     return _dg
 
 
-def _ue8m0_uint8_to_fp32(sf_uint8: torch.Tensor) -> torch.Tensor:
-    """Convert UE8M0 stored as uint8 to fp32 with matching numeric value.
-
-    Shifting left by 23 places each uint8 scale into the IEEE-754 fp32
-    exponent field; the final view reinterprets those bits as fp32.
-    """
-    assert sf_uint8.dtype == torch.uint8
-    return (sf_uint8.to(torch.int32) << 23).contiguous().view(torch.float32)
-
-
 class W4A8MXFP4MXFP8MegaMoEDeepGemmMethod(FusedMoEMethodBase):
     """Weight lifecycle for DeepGEMM MegaMoE W4A8_MXFP4_MXFP8 weights.
 
@@ -8437,46 +8429,15 @@ class W4A8MXFP4MXFP8MegaMoEDeepGemmMethod(FusedMoEMethodBase):
         *,
         device: torch.device,
     ):
-        # ``module._dg`` is the DeepGEMM module cached by ``MegaMoEDeepGemm.__init__``.
-        # Calling ``_import_deep_gemm()`` here would re-run the ``hasattr`` /
-        # ``inspect.signature`` API checks for every layer.
-        dg = module._dg
-        expert_count = w3_w1_weight.shape[0]
-        hidden_size = module.hidden_size
-        intermediate_size = module.intermediate_size
-
-        w3_w1_weight = w3_w1_weight.to(device=device,
-                                       non_blocking=True).contiguous()
-        w3_w1_weight_scale = w3_w1_weight_scale.to(
-            device=device, non_blocking=True).contiguous()
-        w2_weight = w2_weight.to(device=device, non_blocking=True).contiguous()
-        w2_weight_scale = w2_weight_scale.to(device=device,
-                                             non_blocking=True).contiguous()
-
-        l1_sf_fp32 = _ue8m0_uint8_to_fp32(w3_w1_weight_scale)
-        l1_sf = dg.transform_sf_into_required_layout(
-            l1_sf_fp32,
-            mn=intermediate_size * 2,
-            k=hidden_size,
-            recipe=(1, 1, 32),
-            num_groups=expert_count,
-            is_sfa=False,
-        )
-
-        l2_sf_fp32 = _ue8m0_uint8_to_fp32(w2_weight_scale)
-        l2_sf = dg.transform_sf_into_required_layout(
-            l2_sf_fp32,
-            mn=hidden_size,
-            k=intermediate_size,
-            recipe=(1, 1, 32),
-            num_groups=expert_count,
-            is_sfa=False,
-        )
-
-        l1_weight = w3_w1_weight.view(torch.int8)
-        l2_weight = w2_weight.view(torch.int8)
-        return dg.transform_weights_for_mega_moe((l1_weight, l1_sf),
-                                                 (l2_weight, l2_sf))
+        return pack_deepgemm_megamoe_weights(
+            w3_w1_weight,
+            w3_w1_weight_scale,
+            w2_weight,
+            w2_weight_scale,
+            hidden=module.hidden_size,
+            intermediate=module.intermediate_size,
+            deep_gemm=module._dg,
+            device=device)
 
     def transform_weights(self, module: torch.nn.Module) -> None:
         """Transform loaded MXFP4 weights into DG-native form.

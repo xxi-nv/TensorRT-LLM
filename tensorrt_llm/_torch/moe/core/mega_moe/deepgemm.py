@@ -25,6 +25,48 @@ if TYPE_CHECKING:
     from tensorrt_llm.deep_gemm.mega import SymmBuffer
 
 
+def _ue8m0_uint8_to_fp32(sf_uint8: torch.Tensor) -> torch.Tensor:
+    """Convert UE8M0 stored as uint8 to fp32 with matching numeric value.
+
+    Shifting left by 23 places each uint8 scale into the IEEE-754 fp32
+    exponent field; the final view reinterprets those bits as fp32.
+    """
+    assert sf_uint8.dtype == torch.uint8
+    return (sf_uint8.to(torch.int32) << 23).contiguous().view(torch.float32)
+
+
+def pack_deepgemm_megamoe_weights(
+    fc1: torch.Tensor,
+    fc1_sf: torch.Tensor,
+    fc2: torch.Tensor,
+    fc2_sf: torch.Tensor,
+    *,
+    hidden: int,
+    intermediate: int,
+    deep_gemm: ModuleType,
+    device: torch.device,
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Build DeepGEMM's local L1/L2 operands from loaded MXFP4 bytes and UE8M0 scales."""
+
+    def pack_projection(weight, scale, rows, cols):
+        weight = weight.to(device=device, non_blocking=True).contiguous()
+        scale = scale.to(device=device, non_blocking=True).contiguous()
+        packed_scale = deep_gemm.transform_sf_into_required_layout(
+            _ue8m0_uint8_to_fp32(scale),
+            mn=rows,
+            k=cols,
+            recipe=(1, 1, 32),
+            num_groups=weight.shape[0],
+            is_sfa=False,
+        )
+        return weight.view(torch.int8), packed_scale
+
+    return deep_gemm.transform_weights_for_mega_moe(
+        pack_projection(fc1, fc1_sf, 2 * intermediate, hidden),
+        pack_projection(fc2, fc2_sf, hidden, intermediate),
+    )
+
+
 class DeepGemmMegaMoeInputs(NamedTuple):
     x: torch.Tensor
     x_sf: torch.Tensor | None

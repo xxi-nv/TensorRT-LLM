@@ -965,6 +965,7 @@ class TestMnnvlSleepWakeupCoordination:
         dg = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
         nn.Module.__init__(dg)
         dg._symm_buffer = object()
+        dg.ep_size = 2
         executor = object.__new__(PyExecutor)
         executor.model_engine = SimpleNamespace(model=nn.ModuleList([cute]))
         executor.draft_model_engine = SimpleNamespace(model=nn.ModuleList([dg]))
@@ -974,7 +975,7 @@ class TestMnnvlSleepWakeupCoordination:
         executor.llm_args.sleep_config = object()
         with pytest.raises(ValueError, match="DeepGEMM MegaMoE.*symmetric workspace"):
             executor._validate_moe_a2a_checkpoint_support()
-        dg._symm_buffer = None
+        dg.ep_size = 1  # DeepGEMM uses an ordinary torch allocation on one rank.
         executor._validate_moe_a2a_checkpoint_support()
         cute._symm_providers[32] = object()
         with pytest.raises(ValueError, match="MegaMoE CuteDSL.*symmetric workspace"):

@@ -146,7 +146,7 @@ class MegaMoeNvfp4(OpWrapper):
                 if situ is not None:
                     gate_beta, up_beta = situ
                     act = gate_beta * torch.tanh(gate / gate_beta) * torch.sigmoid(gate)
-                    act = act * (up_beta * torch.tanh(up / up_beta))
+                    act = act * (up if up_beta is None else up_beta * torch.tanh(up / up_beta))
                 else:
                     if clamp is not None:
                         gate = gate.clamp(max=clamp)

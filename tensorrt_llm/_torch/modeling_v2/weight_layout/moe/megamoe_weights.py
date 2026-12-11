@@ -63,4 +63,4 @@ class MoEWeightsSpec:
         return weights
 
     def bind_module(self, module: torch.nn.Module) -> MegaMoECuteDslWeightView:
-        return self.bind_layer(dict(module.named_parameters(recurse=False)))
+        return self.bind_layer(dict(module.named_parameters(recurse=False, remove_duplicate=False)))

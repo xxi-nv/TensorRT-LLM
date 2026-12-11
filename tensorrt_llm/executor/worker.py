@@ -59,11 +59,18 @@ __all__ = [
 # touches the PyTorch model zoo should not pay for it.
 _MODELING_UTILS_MODULE = "tensorrt_llm._torch.models.modeling_utils"
 
-# Probed (not imported) in shutdown() so a non-MegaMoE run does not pull in
-# the MoE stack just to release an empty cache. Must stay in sync with the
-# real module path -- a mismatch silently degrades the release to a no-op.
-_MEGA_MOE_DEEPGEMM_MODULE = (
-    "tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm")
+
+def _release_megamoe_symm_buffers() -> None:
+    """Release worker-owned symmetric buffers before destroying the MPI process groups."""
+    for module_name, hook_name in (
+        ("tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op",
+         "release_megamoe_symm_providers"),
+        ("tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm",
+         "release_symm_buffer_cache"),
+    ):
+        release = getattr(sys.modules.get(module_name), hook_name, None)
+        if release is not None:
+            release()
 
 
 class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
@@ -236,13 +243,11 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             # MegaMoE's NVLink symmetric-memory activation workspaces are
             # rendezvoused over the EP group, so they must go before the
             # destroy_process_group() below.
-            mega_moe = sys.modules.get(_MEGA_MOE_DEEPGEMM_MODULE)
             symm_release_error = None
-            if mega_moe is not None:
-                try:
-                    mega_moe.release_symm_buffer_cache()
-                except BaseException as error:
-                    symm_release_error = error
+            try:
+                _release_megamoe_symm_buffers()
+            except BaseException as error:
+                symm_release_error = error
             # No rank may destroy its process group while a peer still needs that
             # group to retry symmetric-buffer destruction.
             symm_release_failures = mpi_comm().allgather(
@@ -333,13 +338,11 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         # doing_shutdown is already set, so a retry would no-op, and skipping
         # the teardown below would leave NCCL communicators alive -- turning a
         # MegaMoE-only failure into a worker teardown hang.
-        mega_moe = sys.modules.get(_MEGA_MOE_DEEPGEMM_MODULE)
-        if mega_moe is not None:
-            try:
-                mega_moe.release_symm_buffer_cache()
-            except Exception as e:
-                logger.error(
-                    f"Failed to release MegaMoE symm buffers on shutdown: {e}")
+        try:
+            _release_megamoe_symm_buffers()
+        except Exception as e:
+            logger.error(
+                f"Failed to release MegaMoE symm buffers on shutdown: {e}")
 
         # Destroy torch distributed process groups so that NCCL communicators
         # are torn down cleanly before MPI session shutdown and process exit.

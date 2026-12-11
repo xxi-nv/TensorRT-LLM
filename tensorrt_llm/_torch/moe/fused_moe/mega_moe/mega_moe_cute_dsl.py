@@ -182,7 +182,6 @@ class MegaMoeCuteDslUnavailable(RuntimeError):
 _RUNTIME_PROBE_CACHE: Dict[int, Union[bool, str]] = {}
 
 _MEGAMOE_PRIME_LADDER = os.environ.get("MEGAMOE_PRIME_LADDER", "1") == "1"
-_MEGAMOE_PRIMED_LADDERS: set = set()
 _MEGAMOE_TUNED_LADDERS: ContextVar[Optional[set]] = ContextVar(
     "megamoe_tuned_ladders", default=None
 )
@@ -2665,7 +2664,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         priming_plan = None
         if self.ep_size > 1:
             if not self.tactic_autotune and _MEGAMOE_PRIME_LADDER:
-                primed_ladders = _MEGAMOE_PRIMED_LADDERS
+                primed_ladders = self._symm_provider.primed_ladders
             elif (
                 self.tactic_autotune
                 and replica_plan is not None

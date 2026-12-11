@@ -384,9 +384,10 @@ def test_rubin_direct_warmup_primes_other_buckets_once(rubin_preparation_backend
     (megamoe,) = _glm_sm107_moe("megamoe")
     backend = rubin_preparation_backend
     backend._maxt_buckets = (32, 64)
-    backend._symm_providers = {bucket: object() for bucket in backend._maxt_buckets}
+    backend._symm_providers = {
+        bucket: SimpleNamespace(primed_ladders=set()) for bucket in backend._maxt_buckets
+    }
     monkeypatch.setattr(megamoe, "_MEGAMOE_PRIME_LADDER", True)
-    monkeypatch.setattr(megamoe, "_MEGAMOE_PRIMED_LADDERS", set())
     monkeypatch.setattr(megamoe.AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=True))
     launches = []
 
@@ -410,3 +411,104 @@ def test_rubin_direct_warmup_primes_other_buckets_once(rubin_preparation_backend
         backend.set_adaptive_launch_tokens(64)
         backend.run_moe(MoERunContext(ids, weights, q, sf, output_dtype=x.dtype))
     assert launches == [(32, 0), (64, 3), (64, 3)]
+
+    # The same geometry on a new world needs its own eager fences.
+    backend._symm_providers = {
+        bucket: SimpleNamespace(primed_ladders=set()) for bucket in backend._maxt_buckets
+    }
+    q, sf = backend.quantize_input_into(x, stage)
+    backend.set_adaptive_launch_tokens(64)
+    backend.run_moe(MoERunContext(ids, weights, q, sf, output_dtype=x.dtype))
+    assert launches[-2:] == [(32, 0), (64, 3)]
+
+
+def test_recreated_process_group_retires_only_its_own_symmetric_workspaces(monkeypatch):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(op.MEGAMOE_OP_UNAVAILABLE_REASON)
+
+    group = SimpleNamespace(WORLD=None)
+    monkeypatch.setattr(
+        op,
+        "dist",
+        SimpleNamespace(
+            group=group,
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            ReduceOp=torch.distributed.ReduceOp,
+            # Both simulated ranks use the same barrier protocol, so MAX preserves the probe.
+            all_reduce=lambda tensor, *, op, group: None,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        op.torch_symm_mem, "empty", lambda n, **kw: torch.empty(n, dtype=kw["dtype"])
+    )
+    rendezvous = []
+
+    def map_peers(buffer, pg):
+        rendezvous.append(pg)
+        return SimpleNamespace(buffer_ptrs=[buffer.data_ptr(), buffer.data_ptr() + len(rendezvous)])
+
+    monkeypatch.setattr(op.torch_symm_mem, "rendezvous", map_peers)
+    for name in (
+        "_MEGAMOE_SYMM_PROVIDER_CACHE",
+        "_MEGAMOE_PROFILING_SCRATCH_CACHE",
+        "_MEGAMOE_FENCED_KEY_WS_REFS",
+        "_MEGAMOE_LAUNCH_EPOCH",
+    ):
+        monkeypatch.setattr(op, name, {})
+    monkeypatch.setattr(op, "_MEGAMOE_FENCED_KEYS", set())
+    monkeypatch.setattr(op, "_MEGAMOE_CAPTURED_SHARED_PTRS", set())
+
+    def allocate(pg):
+        group.WORLD = pg
+        args = dict(
+            process_group=pg,
+            world_size=2,
+            rank=0,
+            hidden_size=128,
+            max_tokens_per_rank=4,
+            num_topk=2,
+            output_dtype=torch.bfloat16,
+            combine_format="bf16",
+            shared_workspace_bytes=128,
+        )
+        provider = op.get_megamoe_symm_provider(**args)
+        assert op.get_megamoe_symm_provider(**args) is provider
+        scratch = op.get_megamoe_profiling_scratch(**args)
+        assert op.get_megamoe_profiling_scratch(**args) is scratch
+        keys = set()
+        for p in (provider, scratch):
+            ptr = p.get_regions().shared_workspace.data_ptr()
+            key = (42, ptr, 2, "barrier")
+            keys.add(key)
+            op._MEGAMOE_FENCED_KEYS.add(key)
+            op._MEGAMOE_FENCED_KEY_WS_REFS[key] = (None, None)
+            op._MEGAMOE_CAPTURED_SHARED_PTRS.add(ptr)
+            op._MEGAMOE_LAUNCH_EPOCH[ptr] = 1
+        return provider, keys
+
+    first_group, second_group = SimpleNamespace(group_name="0"), SimpleNamespace(group_name="0")
+    first, first_keys = allocate(first_group)
+    second, second_keys = allocate(second_group)
+    assert first is not second and first.peer_offsets != second.peer_offsets
+    assert all(pg is first_group for pg in rendezvous[:2])
+    assert all(pg is second_group for pg in rendezvous[2:])
+    assert len(rendezvous) == 4
+
+    group.WORLD = first_group
+    op.release_megamoe_symm_providers()
+    assert list(op._MEGAMOE_SYMM_PROVIDER_CACHE.values()) == [second]
+    assert len(op._MEGAMOE_PROFILING_SCRATCH_CACHE) == 1
+    assert op._MEGAMOE_FENCED_KEYS == set(op._MEGAMOE_FENCED_KEY_WS_REFS) == second_keys
+    assert (
+        op._MEGAMOE_CAPTURED_SHARED_PTRS
+        == set(op._MEGAMOE_LAUNCH_EPOCH)
+        == {k[1] for k in second_keys}
+    )
+    assert not (first_keys & second_keys)
+    group.WORLD = second_group
+    op.release_megamoe_symm_providers()
+    assert not op._MEGAMOE_SYMM_PROVIDER_CACHE and not op._MEGAMOE_PROFILING_SCRATCH_CACHE

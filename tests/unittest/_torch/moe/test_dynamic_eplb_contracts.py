@@ -2937,7 +2937,7 @@ def test_mpi_worker_terminal_cleanup_failure_is_retryable(monkeypatch):
             "mpi_rank": lambda: 0,
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
-            "_MEGA_MOE_DEEPGEMM_MODULE": "missing_test_megamoe_module",
+            "_release_megamoe_symm_buffers": lambda: None,
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )

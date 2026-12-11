@@ -2581,6 +2581,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
 
             self.process_group = process_group
+            self.world_group = dist.group.WORLD
+            self.primed_ladders: set = set()
             self.group_name = str(process_group.group_name)
             self.world_size = int(world_size)
             self.rank = int(rank)
@@ -2626,9 +2628,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 cursor += region
             total_bytes = cursor
 
-            # Enable symm mem on the group exactly once (idempotent).
-            torch_symm_mem.enable_symm_mem_for_group(self.group_name)
-
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
             _verify_megamoe_barrier_protocol_consensus(
                 dist,
@@ -2646,7 +2645,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Collective: every rank in the group must call rendezvous
             # in lockstep. Safe at construction because the backend
             # resolves the EP PG before the first run_moe.
-            self._handle = torch_symm_mem.rendezvous(self._buf, self.group_name)
+            self._handle = torch_symm_mem.rendezvous(self._buf, process_group)
             _register_megamoe_symm_buffer(self._buf)
             local_base = int(self._buf.data_ptr())
             self.peer_offsets: List[int] = []
@@ -2742,6 +2741,23 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 if isinstance(buf, torch.Tensor):
                     _register_megamoe_symm_buffer(buf)
 
+    def release_megamoe_symm_providers() -> None:
+        """Drop this native world's cache ownership after its workers release their graphs."""
+        world = dist.group.WORLD
+        if world is None:
+            return
+        retired_ptrs = set()
+        for cache in (_MEGAMOE_SYMM_PROVIDER_CACHE, _MEGAMOE_PROFILING_SCRATCH_CACHE):
+            for key, provider in list(cache.items()):
+                if provider.world_group is world:
+                    ptr = provider._buf.data_ptr() + provider._region_offsets["shared_workspace"]
+                    retired_ptrs.add(ptr)
+                    del cache[key]
+        _megamoe_prune_fenced_keys({k for k in _MEGAMOE_FENCED_KEYS if k[1] in retired_ptrs})
+        _MEGAMOE_CAPTURED_SHARED_PTRS.difference_update(retired_ptrs)
+        for ptr in retired_ptrs:
+            _MEGAMOE_LAUNCH_EPOCH.pop(ptr, None)
+
     def get_megamoe_symm_provider(
         *,
         process_group,
@@ -2757,7 +2773,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         num_experts_per_rank: Optional[int] = None,
     ) -> MegaMoeSymmMemProvider:
         """Return a cached provider for (group, layout). The cache is
-        keyed on the group ``group_name`` plus every layout knob that
+        keyed on the live group object plus every layout knob that
         affects allocation size so two MoE layers with the same shape
         share the same symmetric buffer.
 
@@ -2772,7 +2788,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 "with mapping.moe_ep_group_pg."
             )
         cache_key = (
-            str(process_group.group_name),
+            id(process_group),  # The cached provider retains the group.
             int(hidden_size),
             int(max_tokens_per_rank),
             int(num_topk),
@@ -2838,7 +2854,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 ".group_name (mapping.moe_ep_group_pg)."
             )
         cache_key = (
-            str(process_group.group_name),
+            id(process_group),  # The cached provider retains the group.
             int(hidden_size),
             int(max_tokens_per_rank),
             int(num_topk),
