@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Response delivery and cleanup while a regular RPC send is in flight."""
 
@@ -8,7 +20,7 @@ import gc
 import threading
 from types import SimpleNamespace
 from typing import NoReturn
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -58,6 +70,66 @@ async def test_reply_before_send_returns(client: RPCClient, reply_error: bool) -
     else:
         assert await asyncio.wait_for(call, timeout=1) == 42
     assert not client._pending_futures
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_type,collective_shutdown,has_engine,exits",
+    [
+        (ValueError, False, False, True),
+        (ValueError, True, False, False),
+        (ValueError, False, True, False),
+        (asyncio.TimeoutError, False, False, False),
+        (None, False, True, False),
+    ],
+    ids=["failed-setup", "collective", "engine-published", "timeout", "success"],
+)
+async def test_rank_zero_exit_after_setup_response(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[Exception] | None,
+    collective_shutdown: bool,
+    has_engine: bool,
+    exits: bool,
+) -> None:
+    from tensorrt_llm.executor.rpc_worker import RpcWorker
+
+    worker = RpcWorker()
+    worker._rpc_collective_shutdown = collective_shutdown
+    worker.engine = Mock() if has_engine else None
+    setup_error = error_type("sleep_config cannot checkpoint the workspace") if error_type else None
+    monkeypatch.setattr(worker, "setup_engine", Mock(return_value=None, side_effect=setup_error))
+    server = RPCServer(worker)
+    stop = asyncio.Event()
+    server._shutdown_event = stop
+    request = RPCRequest("setup", method_name="setup_engine", args=(), kwargs={})
+    replies: list[RPCResponse] = []
+
+    async def send(reply: RPCResponse, *, routing_id: bytes | None) -> None:
+        assert routing_id == b"client"
+        assert not worker.shutdown_event.is_set()
+        replies.append(reply)
+        stop.set()
+
+    server._client_socket = SimpleNamespace(
+        get_async_noblock=AsyncMock(return_value=(request, b"client")),
+        put_async=AsyncMock(side_effect=send),
+    )
+    try:
+        await asyncio.wait_for(server._process_requests(), timeout=1)
+        (reply,) = replies
+        if error_type is asyncio.TimeoutError:
+            assert isinstance(reply.error, RPCTimeout)
+        elif setup_error is not None:
+            assert isinstance(reply.error, RPCError)
+            assert reply.error.cause is setup_error
+            assert str(reply.error) == str(setup_error)
+        else:
+            assert reply.error is None
+        assert worker.shutdown_event.is_set() is exits
+    finally:
+        worker.engine = None
+        worker._rpc_collective_shutdown = False
+        worker.shutdown()
 
 
 @pytest.mark.asyncio
