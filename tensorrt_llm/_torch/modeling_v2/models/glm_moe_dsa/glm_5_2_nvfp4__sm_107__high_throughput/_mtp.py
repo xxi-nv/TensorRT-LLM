@@ -63,7 +63,7 @@ from ._model import Glm52DecoderLayer
 from ._mtp_config import (
     _copy_model_config_with_moe_backend,
     _enable_trtllm_moe_preload_for_draft,
-    _get_mtp_moe_quant_config,
+    resolve_experts_quant_config,
 )
 from .ops.spec.draft_sample_glue import DraftGlueWindow
 
@@ -535,7 +535,7 @@ def build_mtp_draft(model_config, draft_config, lm_head, model):
         mtp_model_config = _copy_model_config_with_moe_backend(
             mtp_model_config,
             requested_moe_backend,
-            quant_config=_get_mtp_moe_quant_config(mtp_model_config, start_layer_idx),
+            quant_config=resolve_experts_quant_config(mtp_model_config, start_layer_idx),
         )
         _enable_trtllm_moe_preload_for_draft(model, mtp_model_config.moe_backend)
     return Glm52MTPForCausalLM(

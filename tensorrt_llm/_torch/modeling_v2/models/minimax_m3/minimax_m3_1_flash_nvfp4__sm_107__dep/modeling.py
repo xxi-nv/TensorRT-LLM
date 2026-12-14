@@ -12,7 +12,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
-from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_nvfp4 import megamoe_nvfp4
+from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_cutedsl_nvfp4 import megamoe_cutedsl_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dflash_merge as _dflash_merge,
 )
@@ -338,7 +338,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         )
         for layer_idx in moe_layer_ids:
             backend = self.model.layers[layer_idx].block_sparse_moe.experts.backend
-            backend._run_cutedsl_core = megamoe_nvfp4
+            backend._run_cutedsl_core = megamoe_cutedsl_nvfp4
             backend.packed_weights_spec = moe_weights_spec
         for line in identity_lines(mapping.rank, mapping.world_size, identities, _KERNEL):
             logger.info(line)
@@ -358,7 +358,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         self._mxdraft = (0, 0)
         self._plain_norms = 0
         self._dspark_glue = {}
-        self._pad_mask = _pad.PadMask(mapping.rank)
+        self._pad_mask = _pad.PadMask(mapping.moe_ep_rank)
         self._pad_layers = 0
         _install_sampler_overrides()
         self._dflash_merge = _dflash_merge.install(getattr(self, "draft_model", None))

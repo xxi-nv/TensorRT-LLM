@@ -352,11 +352,12 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(SharedExpertPlanMixin, TrtllmCutedslMeg
     def cancel_deferred_topk_reduce(self) -> None:
         """Disarm the next launch: it returns the reduced tensor."""
 
-    def run_moe(self, ctx: MoERunContext, *, workspace=None) -> torch.Tensor:
+    def run_moe(self, ctx: MoERunContext, *, workspace: dict | None = None) -> torch.Tensor:
         # The fused route-quant seat consumes its mask itself. A separately routed
-        # call may stage in the BF16 preparation kernel or read its routes directly.
+        # or prestaged call may stage in the BF16 preparation kernel or read its
+        # routes directly; apply any pending mask before either path.
         pad_mask = self._take_pad_mask(ctx.x.shape[0])
-        if pad_mask is not None:
+        if pad_mask is not None and ctx.x.shape[0]:
             assert ctx.token_selected_experts is not None and ctx.token_final_scales is not None
             pad = pad_mask.bool().unsqueeze(1)
             ctx = dataclasses.replace(

@@ -18,16 +18,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from tensorrt_llm._torch.modeling_v2.weight_layout.moe.megamoe_weights import MoEWeightsSpec
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.megamoe_weights import (
+    MegaMoECuteDslNvfp4WeightsSpec,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
 
 
-def moe_weights_spec(backend: TrtllmCutedslMegaMoeNvfp4Impl) -> MoEWeightsSpec:
-    """Use the local slot geometry for the loader's seven packed parameters."""
-    return MoEWeightsSpec(
+def moe_weights_spec(backend: TrtllmCutedslMegaMoeNvfp4Impl) -> MegaMoECuteDslNvfp4WeightsSpec:
+    """Describe the loader's packed planes from the backend's geometry and placement."""
+    return MegaMoECuteDslNvfp4WeightsSpec(
         backend.hidden_size,
         int(backend.intermediate_size_per_partition),
         backend.compute_slot_count,
+        ugpu_weight_layout=backend.ugpu_weight_layout,
     )

@@ -331,6 +331,26 @@ def route(
                 "MEGAMOE_TACTIC_AUTOTUNE=1 is not supported by the "
                 "GLM high-throughput MegaMoE kernels"
             )
+        if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
+            raise NoTarget("GLM high-throughput requires MEGAMOE_UGPU_LAYOUT=none")
+        if os.environ.get("ENABLE_PERFECT_ROUTER") in ("1", "expert_ids"):
+            raise NoTarget(
+                "GLM high-throughput uses the checkpoint router; ENABLE_PERFECT_ROUTER requires V1"
+            )
+        groups = getattr(pretrained_config, "n_group", 1)
+        selected = getattr(pretrained_config, "topk_group", 1)
+        top_k = getattr(pretrained_config, "num_experts_per_tok", 8)
+        _, _, experts, _ = shape
+        if (
+            not 1 <= selected <= groups
+            or experts % groups
+            or not 1 <= top_k <= min(16, selected * (experts // groups))
+            or (groups > 1 and (top_k > 8 or not 2 <= experts // groups <= 32))
+        ):
+            raise NoTarget(
+                f"GLM high-throughput cannot route {experts} experts with n_group={groups}, "
+                f"topk_group={selected}, top_k={top_k}"
+            )
         # fmt: off
         # isort: off
         from .glm_5_2_nvfp4__sm_107__high_throughput.modeling import ModelingV2Glm52Nvfp4Sm107HighThroughput

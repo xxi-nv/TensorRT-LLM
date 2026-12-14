@@ -73,7 +73,6 @@ from typing import (
 )
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 from torch import nn
@@ -101,11 +100,18 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_nvfp4 import megamoe_nvfp4
+from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_cutedsl_nvfp4 import megamoe_cutedsl_nvfp4
 from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel
-from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeBuffers, MegaMoECuteDslWeightView
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeProblem
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
+    BUCKET_RUNGS_BLACKWELL,
+    BUCKET_RUNGS_RUBIN,
+    SymmWorkspace,
+    plan_fused_comm,
+    token_buckets,
+)
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     megamoe_activation_sf_bytes_per_row,
 )
@@ -233,55 +239,14 @@ SF_VEC_SIZE = 16
 COMBINE_FORMAT = "bf16"
 #: Largest top-k the kernel is run at.
 MAX_TOP_K = 16
-#: Rungs of the per-rank token bucket ladder, by architecture (each rung is one compiled kernel).
-BUCKET_RUNGS_RUBIN = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
-BUCKET_RUNGS_BLACKWELL = (256, 1024, 4096)
-
-# Ladders whose buckets have been primed in this process, by layout.
 
 
 def resolve_buckets(max_num_tokens: int) -> List[int]:
-    """The per-rank token bucket ladder: the architecture's rungs below ``max_num_tokens``, then
-    ``max_num_tokens`` itself. A pure function of rank-identical inputs, so every EP rank has the
-    same ladder."""
-    full = int(max_num_tokens)
-    if full <= 0:
-        full = 4096
-    rungs = BUCKET_RUNGS_RUBIN if get_sm_version() == 107 else BUCKET_RUNGS_BLACKWELL
-    buckets = {b for b in rungs if b < full}
-    buckets.add(full)
-    return sorted(buckets)
-
-
-def _as_nvfp4(t: torch.Tensor) -> torch.Tensor:
-    return t if t.dtype == torch.float4_e2m1fn_x2 else t.view(torch.float4_e2m1fn_x2)
-
-
-def _as_fp8_sf(t: torch.Tensor) -> torch.Tensor:
-    return t if t.dtype == torch.float8_e4m3fn else t.view(torch.float8_e4m3fn)
+    return token_buckets(max_num_tokens, get_sm_version())
 
 
 def _leading_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
     return t if t.shape[0] == rows else t[:rows]
-
-
-def _resolve_ep_process_group(mapping: Mapping, ep_size: int):
-    """The EP process group: the mapping's (Ray / DeviceMesh), else WORLD where it is the EP
-    group."""
-    if not dist.is_available() or not dist.is_initialized():
-        raise RuntimeError(
-            "Kimi K3 MegaMoE needs torch.distributed initialized before the layer is built"
-        )
-    try:
-        return mapping.moe_ep_group_pg
-    except (NotImplementedError, AttributeError):
-        pass
-    if dist.get_world_size() == ep_size:
-        return dist.group.WORLD
-    raise RuntimeError(
-        f"Kimi K3 MegaMoE: the mapping has no EP process group and EP ({ep_size}) is not the "
-        f"whole world ({dist.get_world_size()})"
-    )
 
 
 class K3MegaMoE(nn.Module):
@@ -353,44 +318,20 @@ class K3MegaMoE(nn.Module):
             ep_size=ep_size,
             ep_rank=self.ep_rank,
         )
-        self._buckets = resolve_buckets(self.max_num_tokens)
-        self._topk_idx_dtype = torch.int32 if sm == 107 else torch.int64
+        self.mapping = mapping
+        self.sm = sm
         self._sf_bytes_per_row = megamoe_activation_sf_bytes_per_row(hidden_size)
-        # bucket -> MegaMoeSymmMemProvider (filled by create_weights).
-        self._symm_providers: Dict[int, object] = {}
-        # Buckets whose kernel reads x, x_sf and the top-k in place at an exact token count.
-        self._direct_input_buckets: set = set()
-        # (bucket, inference mode) -> buffers; views made under inference mode cannot be updated
-        # in place outside it.
-        self._launch_buffers: Dict[Tuple[int, bool], MegaMoeBuffers] = {}
-        # Bucket-local route IDs stay in ordinary device memory.
-        self._topk_idx_staging: Dict[int, torch.Tensor] = {}
-        # Cute views of this module's weights and topk_idx staging, reused across launches.
-        self._cute_weight_cache: Dict = {}
-        self._weights_created = False
-
-        from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
-
-        ensure_cutedsl_torch_distributed(ep_size)
-        self._ep_pg = _resolve_ep_process_group(mapping, ep_size)
-        # The kernel's barrier-reset fence runs on WORLD.
-        if dist.get_world_size() != ep_size:
-            raise ValueError(
-                f"Kimi K3 MegaMoE needs torch.distributed WORLD == EP; got "
-                f"WORLD={dist.get_world_size()}, EP={ep_size}"
-            )
+        self.workspace: SymmWorkspace | None = None
         if not skip_create_weights_in_init:
             self.create_weights()
 
     def checkpoint_blocked_reason(self) -> Optional[str]:
-        if self._symm_providers:
-            return "Kimi K3 MegaMoE cannot checkpoint its peer-mapped symmetric workspace"
-        return None
+        return self.workspace.checkpoint_blocked_reason() if self.workspace is not None else None
 
     @property
     def buckets(self) -> List[int]:
         """The per-rank token bucket ladder."""
-        return list(self._buckets)
+        return token_buckets(self.max_num_tokens, self.sm)
 
     # ------------------------------------------------------------------
     # Construction-time collectives and parameters.
@@ -398,57 +339,27 @@ class K3MegaMoE(nn.Module):
     def create_weights(self) -> None:
         """Rendezvous the symmetric memory of every bucket (collective over the EP group: every
         rank calls this in the same order), then create the parameters. Once per module."""
-        if self._weights_created:
+        if self.workspace is not None:
             return
-        self._alloc_symm_providers()
-        self.backend.create_weights()
-        self._weights_created = True
-
-    def _alloc_symm_providers(self) -> None:
-        from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
-
-        if not op.IS_MEGAMOE_OP_AVAILABLE:
-            raise RuntimeError(
-                f"the MegaMoE CuTe DSL op is unavailable: {op.MEGAMOE_OP_UNAVAILABLE_REASON}"
-            )
-        b = self.backend
-        for max_t in self._buckets:
-            properties = op.query_megamoe_kernel_properties(
+        workspace = SymmWorkspace(
+            self.mapping,
+            problem=MegaMoeProblem(
                 world_size=self.ep_size,
-                num_topk=self.top_k,
-                num_experts_per_rank=b.expert_size_per_partition,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=self.intermediate_size,
-                expand_intermediate_size_per_partition=2 * self.intermediate_size,
-                max_tokens_per_rank=max_t,
+                local_rank=self.ep_rank,
+                top_k=self.top_k,
+                local_experts=self.backend.expert_size_per_partition,
+                hidden=self.hidden_size,
+                intermediate=self.intermediate_size,
                 apply_topk_in_fc1=False,
-                gate_up_clamp=None,
-                swiglu_alpha=None,
-                swiglu_beta=None,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
-                in_kernel_fc2_reduce=False,
                 combine_format=COMBINE_FORMAT,
-            )
-            if properties.supports_direct_inputs:
-                self._direct_input_buckets.add(max_t)
-            self._symm_providers[max_t] = op.get_megamoe_symm_provider(
-                process_group=self._ep_pg,
-                world_size=self.ep_size,
-                rank=self.ep_rank,
-                hidden_size=self.hidden_size,
-                max_tokens_per_rank=max_t,
-                num_topk=self.top_k,
-                output_dtype=self.dtype,
-                combine_format=COMBINE_FORMAT,
-                shared_workspace_bytes=properties.shared_workspace_bytes,
-            )
-        if len(self._buckets) > 1 and self.ep_rank == 0:
-            logger.info(
-                "[K3MegaMoE] max_tokens_per_rank buckets=%s (one symmetric provider + kernel per "
-                "bucket; per-launch bucket = smallest >= max(all_rank_num_tokens))",
-                self._buckets,
-            )
+            ),
+            max_num_tokens=self.max_num_tokens,
+            sm=self.sm,
+        )
+        self.backend.create_weights()
+        self.workspace = workspace
 
     # ------------------------------------------------------------------
     # Forward.
@@ -482,23 +393,21 @@ class K3MegaMoE(nn.Module):
             input_ready_event.wait()
         if isinstance(x, Fp4QuantizedTensor):
             raise NotImplementedError("Kimi K3 MegaMoE quantizes a BF16 input itself")
-        if not self._weights_created:
+        if self.workspace is None:
             raise RuntimeError("create_weights() must run before the forward")
-        output_dtype = x.dtype
-
-        if all_rank_num_tokens is not None and len(all_rank_num_tokens) > 1:
-            counts = [int(v) for v in all_rank_num_tokens]
-            if len(counts) != self.ep_size:
-                raise ValueError(
-                    f"all_rank_num_tokens has {len(counts)} entries for EP size {self.ep_size}"
-                )
-            num_tokens = counts[self.ep_rank]
-            bucket_hint: Optional[int] = max(counts)
-        else:
-            num_tokens = int(all_rank_num_tokens[0]) if all_rank_num_tokens else int(x.shape[0])
-            bucket_hint = None
-        if num_tokens > x.shape[0]:
-            raise ValueError(f"{num_tokens} tokens on this rank but x has {x.shape[0]} rows")
+        chunks = plan_fused_comm(
+            x.shape[0],
+            all_rank_num_tokens,
+            ep_size=self.ep_size,
+            ep_rank=self.ep_rank,
+            max_tokens=self.max_num_tokens,
+        )
+        if len(chunks) != 1:
+            raise RuntimeError(
+                f"Kimi K3 MegaMoE requires one bucket of at most {self.max_num_tokens} rows"
+            )
+        num_tokens = chunks[0].local_tokens
+        bucket = self.workspace.select_bucket(chunks[0].max_rank_tokens)
         x = _leading_rows(x, num_tokens)
 
         if num_tokens > 0:
@@ -521,7 +430,19 @@ class K3MegaMoE(nn.Module):
             scales = torch.empty((0, self.top_k), dtype=torch.float32, device=x.device)
 
         x_fp4, x_sf = self.quantize_input(x)
-        return self._run(x_fp4, x_sf, ids, scales, num_tokens, bucket_hint, output_dtype)
+        weights = self.backend.weight_view
+        if AutoTuner.get().is_tuning_mode:
+            self.workspace.prime(bucket, weights)
+        return megamoe_cutedsl_nvfp4(
+            bucket=bucket,
+            x=x_fp4,
+            x_sf=x_sf,
+            topk_idx=ids,
+            topk_weights=scales,
+            weight_view=weights,
+            num_tokens=num_tokens,
+            apply_topk_in_fc1=False,
+        ).to(x.dtype)
 
     def quantize_input(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """``(x, x_sf)``: packed E2M1 ``uint8 [n, H / 2]`` and linear E4M3 block scales
@@ -536,212 +457,6 @@ class K3MegaMoE(nn.Module):
             )
         x_fp4, x_sf = fp4_quantize(x_bf16, self.backend.fc31_input_scale, SF_VEC_SIZE, False, False)
         return x_fp4, x_sf.view(rows, self._sf_bytes_per_row)
-
-    def _select_bucket(self, hint: Optional[int]) -> int:
-        """The smallest bucket that holds ``hint`` tokens (rank-identical), the top one without."""
-        if hint is None or hint <= 0:
-            return self._buckets[-1]
-        for bucket in self._buckets:
-            if hint <= bucket:
-                return bucket
-        raise RuntimeError(
-            f"Kimi K3 MegaMoE: {hint} tokens per rank exceed the top bucket {self._buckets[-1]}"
-        )
-
-    def _run(
-        self,
-        x_fp4: torch.Tensor,
-        x_sf: torch.Tensor,
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-        num_tokens: int,
-        bucket_hint: Optional[int],
-        output_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Pick the bucket, prime the ladder in tuning mode, stage (or hand over) the inputs and
-        launch."""
-        max_t = self._select_bucket(bucket_hint)
-        if num_tokens > max_t:
-            raise RuntimeError(
-                f"Kimi K3 MegaMoE got {num_tokens} tokens but the bucket holds {max_t} "
-                f"(buckets={self._buckets})"
-            )
-        device = x_fp4.device
-        if AutoTuner.get().is_tuning_mode:
-            self._prime_ladder(max_t, device, output_dtype)
-
-        bufs = self._acquire_buffers(max_t, device)
-        return self._run_bucket(
-            bufs, x_fp4, x_sf, topk_idx, topk_weights, num_tokens, max_t, output_dtype
-        )
-
-    def _run_bucket(
-        self,
-        bufs: MegaMoeBuffers,
-        x: torch.Tensor,
-        x_sf: torch.Tensor,
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-        num_tokens: int,
-        max_t: int,
-        output_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        return megamoe_nvfp4(
-            bufs=bufs,
-            x=x,
-            x_sf=x_sf,
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-            weight_view=self.backend.weight_view,
-            num_tokens=num_tokens,
-            top_k=self.top_k,
-            hidden=self.hidden_size,
-            intermediate=self.intermediate_size,
-            local_experts=self.backend.expert_size_per_partition,
-            output_dtype=output_dtype,
-            world_size=self.ep_size,
-            local_rank=self.ep_rank,
-            launch_max_T=max_t,
-            direct_inputs_eligible=(num_tokens == max_t and max_t in self._direct_input_buckets),
-            launch=self._launch,
-        )
-
-    def _acquire_buffers(self, max_t: int, device: torch.device) -> MegaMoeBuffers:
-        key = (max_t, torch.is_inference_mode_enabled())
-        bufs = self._launch_buffers.get(key)
-        if bufs is None:
-            topk_idx = self._topk_idx_staging.get(max_t)
-            if topk_idx is None:
-                # -1: the kernel's dispatch skips the rows past the live tokens.
-                topk_idx = torch.full(
-                    (max_t, self.top_k), -1, dtype=self._topk_idx_dtype, device=device
-                )
-                self._topk_idx_staging[max_t] = topk_idx
-            regions = self._symm_providers[max_t].get_regions()
-            bufs = MegaMoeBuffers(
-                activation=regions.activation,
-                activation_sf=regions.activation_sf,
-                topk_weights=regions.topk_weights,
-                combine_output=regions.combine_output,
-                shared_workspace=regions.shared_workspace,
-                peer_offsets=regions.peer_offsets,
-                topk_idx_local=topk_idx,
-            )
-            self._launch_buffers[key] = bufs
-        return bufs
-
-    def _launch(
-        self,
-        *,
-        activation: torch.Tensor,
-        activation_sf: torch.Tensor,
-        topk_idx: torch.Tensor,
-        topk_weights: torch.Tensor,
-        weight_view: MegaMoECuteDslWeightView,
-        combine_output: torch.Tensor,
-        shared_workspace: torch.Tensor,
-        world_size: int,
-        local_rank: int,
-        top_k: int,
-        hidden: int,
-        peer_offsets: tuple[int, ...],
-        num_tokens: int,
-        output_dtype: torch.dtype,
-        launch_max_T: int,
-        replica_plan=None,
-        staged_inputs: bool = False,
-        before_launch=None,
-    ) -> torch.Tensor:
-        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
-            run_cute_dsl_megamoe_nvfp4_blackwell,
-            set_active_megamoe_cute_buffer_cache,
-            set_active_megamoe_cute_weight_cache,
-        )
-
-        set_active_megamoe_cute_weight_cache(self._cute_weight_cache)
-        provider = self._symm_providers.get(launch_max_T) if staged_inputs else None
-        set_active_megamoe_cute_buffer_cache(provider.cute_views if provider is not None else None)
-        try:
-            run_cute_dsl_megamoe_nvfp4_blackwell(
-                activation=_as_nvfp4(activation),
-                activation_sf=_as_fp8_sf(activation_sf),
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                **weight_view.kernel_operands(),
-                combine_output=combine_output,
-                shared_workspace=shared_workspace,
-                world_size=world_size,
-                local_rank=local_rank,
-                num_topk=top_k,
-                num_experts_per_rank=self.backend.expert_size_per_partition,
-                hidden_size=hidden,
-                intermediate_size_per_partition=self.intermediate_size,
-                expand_intermediate_size_per_partition=2 * self.intermediate_size,
-                max_tokens_per_rank=launch_max_T,
-                peer_offsets=peer_offsets,
-                apply_topk_in_fc1=False,
-                gate_up_clamp=None,
-                swiglu_alpha=None,
-                swiglu_beta=None,
-                act_alpha=self.situ_beta,
-                act_beta=self.situ_linear_beta,
-                in_kernel_fc2_reduce=False,
-                combine_format=COMBINE_FORMAT,
-                tactic_autotune=False,
-                num_tokens=num_tokens,
-                helper_expert_count=0,
-                hot_expert_weight_ready_flags=None,
-                hot_expert_weight_ready_generation=0,
-            )
-        finally:
-            set_active_megamoe_cute_weight_cache(None)
-            set_active_megamoe_cute_buffer_cache(None)
-        if num_tokens == 0:
-            return torch.empty(
-                (0, self.hidden_size), dtype=output_dtype, device=combine_output.device
-            )
-        return combine_output[:num_tokens].squeeze(1).to(output_dtype)
-
-    def _prime_ladder(self, live_t: int, device: torch.device, output_dtype: torch.dtype) -> None:
-        """Launch every other bucket once with zero tokens (once per process and layout), so no
-        bucket compiles or fences inside a serving iteration or a CUDA graph capture."""
-        key = (
-            tuple(self._buckets),
-            self.ep_size,
-            self.hidden_size,
-            self.intermediate_size,
-            self.backend.expert_size_per_partition,
-            self.top_k,
-            COMBINE_FORMAT,
-            None,
-            self.situ_beta,
-            self.situ_linear_beta,
-            False,
-            str(device),
-            output_dtype,
-        )
-        primed_ladders = self._symm_providers[self._buckets[-1]].primed_ladders
-        if key in primed_ladders:
-            return
-        primed = []
-        for max_t in self._buckets:
-            if max_t == live_t:
-                continue
-            bufs = self._acquire_buffers(max_t, device)
-            self._run_bucket(
-                bufs,
-                bufs.activation[:0],
-                bufs.activation_sf[:0],
-                bufs.topk_idx_local[:0],
-                bufs.topk_weights[:0],
-                0,
-                max_t,
-                output_dtype,
-            )
-            primed.append(max_t)
-        primed_ladders.add(key)
-        if self.ep_rank == 0:
-            logger.debug("[K3MegaMoE] bucket priming complete: count=%s", len(primed))
 
 
 __all__ = [

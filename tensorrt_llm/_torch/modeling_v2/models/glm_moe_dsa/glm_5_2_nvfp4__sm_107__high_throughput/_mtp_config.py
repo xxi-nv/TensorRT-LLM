@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Configuration and quantization scope for the high-throughput target's MTP layers."""
+"""Expert quantization shared by the decoder and its embedded MTP draft."""
 
 import copy
 from typing import Optional
@@ -9,6 +9,7 @@ from torch import nn
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 def _copy_model_config_with_moe_backend(
@@ -36,27 +37,33 @@ def _copy_model_config_with_moe_backend(
     return draft_config
 
 
-def _get_mtp_moe_quant_config(model_config: ModelConfig, layer_idx: int) -> QuantConfig:
-    """Return the routed-expert quant config for an embedded MTP layer.
+def resolve_experts_quant_config(model_config: ModelConfig, layer_idx: int) -> QuantConfig:
+    """Resolve the same expert format for draft backend selection and weight construction.
 
-    The first constructed MTP layer represents all MTP layers when resolving
-    AUTO because they share one backend setting.
+    A checkpoint may number embedded draft layers after the decoder or from zero
+    in a separate MTP namespace. An exclusion wins over either spelling.
     """
+    default = model_config.quant_config
     layer_quant_configs = model_config.quant_config_dict or {}
-    prefixes = [f"model.layers.{layer_idx}."]
+    prefixes = [f"model.layers.{layer_idx}.mlp.experts"]
     num_hidden_layers = getattr(model_config.pretrained_config, "num_hidden_layers", None)
     if num_hidden_layers is not None and layer_idx >= num_hidden_layers:
-        prefixes.append(f"mtp.layers.{layer_idx - num_hidden_layers}.")
+        prefixes.append(f"mtp.layers.{layer_idx - num_hidden_layers}.mlp.experts")
 
+    if any(default.is_module_excluded_from_quantization(name) for name in prefixes):
+        return QuantConfig(kv_cache_quant_algo=default.kv_cache_quant_algo)
     for prefix in prefixes:
-        quant_config = layer_quant_configs.get(f"{prefix}mlp.experts")
+        quant_config = layer_quant_configs.get(prefix)
         if quant_config is not None:
             return quant_config
     for prefix in prefixes:
         for name, quant_config in layer_quant_configs.items():
-            if name.startswith(prefix) and ".experts" in name:
+            if name.startswith(prefix + "."):
                 return quant_config
-    return model_config.quant_config
+    if default.quant_algo == QuantAlgo.MIXED_PRECISION:
+        # Mixed checkpoints only list the modules they quantized.
+        return QuantConfig(kv_cache_quant_algo=default.kv_cache_quant_algo)
+    return default
 
 
 def _enable_trtllm_moe_preload_for_draft(model: nn.Module, moe_backend: str) -> None:

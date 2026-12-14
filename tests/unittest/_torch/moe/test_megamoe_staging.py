@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regression tests of the MegaMoE CuteDSL backend's input staging."""
 
-import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -159,8 +158,8 @@ def test_routes_replaced_after_the_fused_route_quant_are_staged_without_the_acti
     )
     del backend._stage_inputs  # the real staging, down to the route op
     stage = backend._stage_inputs
-    backend._stage_inputs = lambda **kw: stage_activation.append(kw["stage_activation"]) or stage(
-        **kw
+    backend._stage_inputs = lambda **kw: (
+        stage_activation.append(kw["stage_activation"]) or stage(**kw)
     )
     x = torch.zeros(rows, 64, dtype=torch.bfloat16)
 
@@ -187,239 +186,94 @@ def test_routes_replaced_after_the_fused_route_quant_are_staged_without_the_acti
     assert backend._quantized_into is None and backend._prestaged is None
 
 
-_GLM_SM107 = (
-    "tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput"
-)
+def test_fused_comm_rank_plan_preserves_idle_launches_and_skips_padding():
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import FusedCommChunk, plan_fused_comm
 
-
-def _glm_sm107_moe(*names):
-    """The GLM-5.2 SM107 MoE modules, or a skip where the op or the target is absent."""
-    from tensorrt_llm._torch.modeling_v2._native import NoTarget
-    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as shared
-
-    if not shared.IS_MEGAMOE_OP_AVAILABLE:
-        pytest.skip("the MegaMoE CuteDSL op is not available")
-    try:
-        return [importlib.import_module(f"{_GLM_SM107}.ops.moe.{name}") for name in names]
-    except NoTarget as error:
-        pytest.skip(f"this installation does not carry the GLM-5.2 SM107 target: {error}")
-
-
-@pytest.fixture
-def rubin_preparation_backend(preparation_backend):
-    (megamoe,) = _glm_sm107_moe("megamoe")
-    backend = preparation_backend
-    backend.__class__ = megamoe.RubinMegaMoE
-    backend.cache_derived_state()
-    backend._pending_direct_stage = backend._deferred_topk_tokens = None
-    backend._launch_defer = False
-    backend.apply_topk_in_fc1 = True
-    backend.act_alpha = backend.act_beta = backend.act_clamp = None
-    backend.combine_format = "bf16"
-    return backend
-
-
-def _direct_stage(megamoe, bucket, ids, weights_in, activation, sf):
-    rows, top_k = ids.shape
-    indices = torch.full((bucket, top_k), -1, dtype=torch.int32)
-    weights = torch.zeros(bucket, top_k)
-    indices[:rows].copy_(ids)
-    weights[:rows].copy_(weights_in)
-    return megamoe.DirectStage(bucket, rows, indices, weights, activation, sf)
-
-
-def test_rubin_direct_launch_spends_the_quantize_input_preparation(rubin_preparation_backend):
-    """Regression: a GLM-5.2 SM107 direct launch kept the output dtype and the staged-rows record
-    of quantize_input, so a later launch into a bucket without a staging raised at its check."""
-    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
-
-    (megamoe,) = _glm_sm107_moe("megamoe")
-    backend = rubin_preparation_backend
-    backend._maxt_buckets = (4, 8, 16)
-    backend.set_adaptive_launch_tokens(None)  # a forward that set neither the hint nor a dtype
-    cpu = torch.device("cpu")
-    backend._acquire_buffers(
-        top_k=2, hidden=64, device=cpu, output_dtype=torch.bfloat16, launch_max_T=16
-    )
-    x, ids, weights = torch.zeros(3, 64).bfloat16(), torch.zeros(3, 2).int(), torch.ones(3, 2)
-
-    def launch(quantized, sf):
-        context = MoERunContext(ids, weights, quantized, sf, output_dtype=torch.bfloat16)
-        backend.run_moe(context)
-
-    for _ in range(2):  # direct decodes, in RubinFusedCommScheduler's order
-        rows = torch.zeros(8, 32, dtype=torch.uint8), torch.zeros(8, 4, dtype=torch.uint8)
-        stage = _direct_stage(megamoe, 8, ids, weights, *rows)
-        quantized = backend.quantize_input_into(x, stage)
-        backend.set_adaptive_launch_tokens(8)
-        launch(*quantized)
-    quantized = backend.quantize_input_into(x, stage)
-    backend.set_adaptive_launch_tokens(4)
-    with pytest.raises(RuntimeError, match="does not match the lockstep launch bucket"):
-        launch(*quantized)
-    backend.set_adaptive_launch_tokens(4, output_dtype=torch.bfloat16)  # a bucket never launched
-    launch(*backend.quantize_input(x))
-
-
-def test_rubin_glm_buckets_read_the_kernel_properties_by_name(monkeypatch):
-    """Regression: GLM-5.2 SM107 multi-rank init failed unpacking the kernel-properties record."""
-    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as shared
-    from tensorrt_llm._torch.utils import ActivationType
-
-    runner, megamoe = _glm_sm107_moe("megamoe_runner", "megamoe")
-
-    class GenerationPhaseRunner:
-        def __init__(self, local_rank, output_dtype, **kwargs):
-            self.max_tokens_per_rank = kwargs["max_tokens_per_rank"]
-
-        def unique_id(self):
-            return "generation-phase"
-
-        def _default_tactic(self, num_tokens):
-            return None
-
-        def _resolve_kernel_descriptor(self, tactic, allow_fallback):
-            return SimpleNamespace(get_workspace_sizes=lambda: (0, 2048)), None
-
-    generic = shared.MegaMoeKernelProperties(4096, False, True)
-    monkeypatch.setattr(
-        shared, "query_megamoe_kernel_properties", lambda **kw: generic, raising=False
-    )
-    monkeypatch.setattr(runner, "RubinMegaMoERunner", GenerationPhaseRunner)
-    providers = []
-    monkeypatch.setattr(
-        shared,
-        "get_megamoe_symm_provider",
-        lambda **kw: providers.append(kw["shared_workspace_bytes"]) or object(),
-        raising=False,
-    )
-    ladder = (32, 64, 128, 192, 256, 1024, 4096)
-    backend = SimpleNamespace(
-        _ep_pg=object(),
-        routing_method=SimpleNamespace(experts_per_token=8),
-        _maxt_buckets=ladder,
-        _profiling_scratch_provider_ref=None,
-        _launch_buffers={},
-        ep_size=16,
-        ep_rank=0,
-        compute_slot_count=16,
-        hidden_size=6144,
-        intermediate_size_per_partition=2048,
-        expand_intermediate_size_per_partition=4096,
-        apply_topk_in_fc1=True,
-        act_clamp=None,
-        activation_type=ActivationType.Swiglu,
-        act_alpha=None,
-        act_beta=None,
-        _use_in_kernel_fc2_reduce=lambda max_T: False,
-        combine_format="bf16",
-        _genphase_direct_input_buckets=set(),
-        _padding_drop_buckets=set(),
-        dtype=torch.bfloat16,
-        _symm_providers={},
-        tactic_autotune=False,
-    )
-    megamoe.RubinMegaMoE._alloc_symm_provider(backend)
-    generation_phase = set(runner.GEN_TOKEN_BUCKETS) & set(ladder)
-    assert backend._genphase_direct_input_buckets == generation_phase
-    assert backend._padding_drop_buckets == set(ladder) - generation_phase
-    assert providers == [2048 if bucket in generation_phase else 4096 for bucket in ladder]
-    for bucket in (64, 256):
-        properties = runner.query_rubin_kernel_properties(max_tokens_per_rank=bucket)
-        assert isinstance(properties, shared.MegaMoeKernelProperties)
-
-
-@pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("bucket", [32, 64, 128, 192])
-def test_rubin_generation_buckets_issue_before_launch_before_the_kernel(
-    rubin_preparation_backend, monkeypatch, bucket, direct
-):
-    """Regression: GLM-5.2 SM107's generation-bucket launches dropped MoERunContext.before_launch,
-    so under online EPLB the kernel could run alongside the statistic allreduce and hang."""
-    from _torch.modeling_v2._validating import validating
-
-    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
-
-    runner, megamoe = _glm_sm107_moe("megamoe_runner", "megamoe")
-    assert bucket in runner.GEN_TOKEN_BUCKETS
-    backend = rubin_preparation_backend
-    del backend._launch_megamoe_kernel  # the generation-bucket launch, down to the runner
-    backend._maxt_buckets, backend.max_num_tokens = (32, 64, 128, 192), 192
-    backend._symm_providers = {b: SimpleNamespace(cute_views=None) for b in backend._maxt_buckets}
-    backend._use_in_kernel_fc2_reduce = lambda max_T: False
-    backend._cute_weight_cache = None
-    trace = []
-    monkeypatch.setattr(megamoe, "get_rubin_runner", lambda **kw: object())
-    monkeypatch.setattr(megamoe, "run_rubin_megamoe", lambda *a, **kw: trace.append("launch"))
-    rows = 3
-    x = torch.zeros(rows, 64).bfloat16()
-    ids, weights_in = torch.zeros(rows, 2).int(), torch.ones(rows, 2)
-    if direct:  # RubinFusedCommScheduler's order: quantize into the stage, then the bucket hint
-        backend.set_adaptive_launch_tokens(None)
-        activation = torch.zeros(bucket, 32, dtype=torch.uint8)
-        stage = _direct_stage(
-            megamoe, bucket, ids, weights_in, activation, torch.zeros(bucket, 4, dtype=torch.uint8)
+    # The largest rank fills three chunks. Even rank 2's two empty tails take part.
+    counts = [7, 0, 1, 5]
+    plans = [plan_fused_comm(7, counts, ep_size=4, ep_rank=rank, max_tokens=3) for rank in range(4)]
+    for plan, sizes in zip(plans, ((3, 2, 2), (0, 0, 0), (1, 0, 0), (2, 2, 1)), strict=True):
+        assert plan == tuple(
+            FusedCommChunk(sum(sizes[:i]), sizes[i], largest) for i, largest in enumerate((3, 2, 2))
         )
-        quantized, sf = backend.quantize_input_into(x, stage)
-        backend.set_adaptive_launch_tokens(bucket)
-    else:
-        backend.set_adaptive_launch_tokens(bucket, output_dtype=torch.bfloat16)
-        quantized, sf = backend.quantize_input(x)
-    context = MoERunContext(
-        ids,
-        weights_in,
-        quantized,
-        sf,
-        output_dtype=torch.bfloat16,
-        before_launch=lambda: trace.append("wait"),
+    for local in (None, [], [3]):
+        assert plan_fused_comm(3, local, ep_size=4, ep_rank=3, max_tokens=3) == (
+            FusedCommChunk(0, 3, None),
+        )
+    for invalid, reason in (
+        ([2, 1], "per EP rank"),
+        ([2, -1, 2, 2], "counts"),
+        ([4] * 4, "counts"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            plan_fused_comm(3, invalid, ep_size=4, ep_rank=0, max_tokens=3)
+
+
+def test_symmetric_workspace_sizes_and_primes_each_process_group_once(monkeypatch):
+    """Probe/launch must agree, and sibling layers must not retire each other's providers."""
+    from tensorrt_llm._torch.moe.core.mega_moe import workspace
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    mapping = SimpleNamespace(moe_ep_size=2, moe_ep_rank=0, moe_tp_size=1, moe_cluster_size=1)
+    problem = workspace.MegaMoeProblem(
+        world_size=2,
+        local_rank=0,
+        top_k=2,
+        hidden=64,
+        intermediate=32,
+        local_experts=2,
+        apply_topk_in_fc1=True,
     )
-    with validating(megamoe.megamoe_nvfp4):
-        backend.run_moe(context)
-    assert trace == ["wait", "launch"]
-
-
-def test_rubin_direct_warmup_primes_other_buckets_once(rubin_preparation_backend, monkeypatch):
-    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
-
-    (megamoe,) = _glm_sm107_moe("megamoe")
-    backend = rubin_preparation_backend
-    backend._maxt_buckets = (32, 64)
-    backend._symm_providers = {
-        bucket: SimpleNamespace(primed_ladders=set()) for bucket in backend._maxt_buckets
-    }
-    monkeypatch.setattr(megamoe, "_MEGAMOE_PRIME_LADDER", True)
-    monkeypatch.setattr(megamoe.AutoTuner, "get", lambda: SimpleNamespace(is_tuning_mode=True))
+    providers = {}
     launches = []
+    monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
+    monkeypatch.setattr(workspace, "_ep_group", lambda m: m.group)
 
-    def record_launch(**kwargs):
-        launches.append((kwargs["launch_max_T"], kwargs["num_tokens"]))
-        return kwargs["combine_output"]
+    def provider(*, process_group, max_tokens_per_rank, shared_workspace_bytes, **kwargs):
+        cap = max_tokens_per_rank
+        regions = SimpleNamespace(
+            activation=torch.zeros(cap, 32, dtype=torch.uint8),
+            activation_sf=torch.zeros(cap, 4, dtype=torch.uint8),
+            topk_weights=torch.ones(cap, 2),
+            combine_output=torch.empty(cap, 1, 64, dtype=torch.bfloat16),
+            shared_workspace=torch.empty(shared_workspace_bytes, dtype=torch.uint8),
+            peer_offsets=(0, 4096),
+        )
+        return providers.setdefault(
+            (process_group, cap),
+            SimpleNamespace(get_regions=lambda: regions, primed_ladders=set(), cute_views={}),
+        )
 
-    backend._launch_megamoe_kernel = record_launch
-    x = torch.zeros(3, 64, dtype=torch.bfloat16)
-    ids, weights = torch.zeros(3, 2, dtype=torch.int32), torch.ones(3, 2)
-    stage = _direct_stage(
-        megamoe,
-        64,
-        ids,
-        weights,
-        torch.zeros(64, 32, dtype=torch.uint8),
-        torch.zeros(64, 4, dtype=torch.uint8),
-    )
-    for _ in range(2):
-        q, sf = backend.quantize_input_into(x, stage)
-        backend.set_adaptive_launch_tokens(64)
-        backend.run_moe(MoERunContext(ids, weights, q, sf, output_dtype=x.dtype))
-    assert launches == [(32, 0), (64, 3), (64, 3)]
+    def bind(problem, capacity, reduce):
+        props = op.MegaMoeKernelProperties(capacity * 16, True, False)
+        return workspace.MegaMoeKernel(problem, capacity, reduce, props, launch)
 
-    # The same geometry on a new world needs its own eager fences.
-    backend._symm_providers = {
-        bucket: SimpleNamespace(primed_ladders=set()) for bucket in backend._maxt_buckets
-    }
-    q, sf = backend.quantize_input_into(x, stage)
-    backend.set_adaptive_launch_tokens(64)
-    backend.run_moe(MoERunContext(ids, weights, q, sf, output_dtype=x.dtype))
-    assert launches[-2:] == [(32, 0), (64, 3)]
+    def launch(kernel, bufs, weights, rows, deferred):
+        assert bufs.shared_workspace.numel() == kernel.properties.shared_workspace_bytes
+        assert (bufs.topk_idx_local == -1).all() and (bufs.topk_weights == 0).all()
+        launches.append((kernel.capacity, rows))
+
+    monkeypatch.setattr(op, "get_megamoe_symm_provider", provider, raising=False)
+    for name in ("set_active_megamoe_cute_weight_cache", "set_active_megamoe_cute_buffer_cache"):
+        monkeypatch.setattr(op, name, lambda cache: None, raising=False)
+    for generation in (1, 2):
+        mapping.group = object()
+        for _ in range(2):
+            ws = workspace.SymmWorkspace(
+                mapping, problem=problem, max_num_tokens=128, sm=107, bind_kernel=bind
+            )
+            live = ws.select_bucket(37)
+            assert live.kernel.capacity == 64
+            assert ws.select_bucket(None).kernel.capacity == 128
+            with pytest.raises(RuntimeError, match="exceeds"):
+                ws.select_bucket(129)
+            ws.prime(live, object())
+            assert launches == [(32, 0), (128, 0)] * generation
+            assert ws.checkpoint_blocked_reason()
+            ws.close()
+            assert ws.checkpoint_blocked_reason() is None
+            with pytest.raises(RuntimeError, match="closed"):
+                ws.select_bucket(37)
 
 
 def test_recreated_process_group_retires_only_its_own_symmetric_workspaces(monkeypatch):

@@ -30,8 +30,10 @@
 
 """GLM-5.2 decoder modules and the checkpoint-compatible prefill path."""
 
+import contextlib
 import copy
 import math
+import os
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -45,6 +47,7 @@ from tensorrt_llm._torch.attention.attention import (
 )
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.distributed import (
     AllReduce,
     AllReduceFusionOp,
@@ -55,26 +58,11 @@ from tensorrt_llm._torch.distributed import (
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_cutedsl_nvfp4 import megamoe_cutedsl_nvfp4
+from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel, EagerFusionConfig
 from tensorrt_llm._torch.modules.decoder_layer import DecoderLayer
 from tensorrt_llm._torch.modules.embedding import Embedding
-from tensorrt_llm._torch.moe.fused_moe import (
-    DEFAULT_MOE_ACTIVATION,
-    DeepSeekV3MoeRoutingMethod,
-    MoEWeightLoadingMode,
-    SwigluActivation,
-)
-from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
-from tensorrt_llm.bindings.internal.thop import BufferKind
-from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
-from tensorrt_llm.quantization.mode import QuantAlgo
-
-# isort: off
-from tensorrt_llm._torch.moe.fused_moe.routing import Deepseekv3RoutingImpl
-
-# isort: on
-from tensorrt_llm._torch.models.modeling_utils import DecoderModel, EagerFusionConfig
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (
     Linear,
@@ -84,7 +72,22 @@ from tensorrt_llm._torch.modules.linear import (
 )
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
+from tensorrt_llm._torch.moe import live_rows
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeLaunchBucket, MegaMoeProblem
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
+    FusedCommChunk,
+    SymmWorkspace,
+    plan_fused_comm,
+)
+from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
+from tensorrt_llm._torch.moe.fused_moe import (
+    DEFAULT_MOE_ACTIVATION,
+    DeepSeekV3MoeRoutingMethod,
+    MoEWeightLoadingMode,
+    SwigluActivation,
+)
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
+from tensorrt_llm._torch.route_capture import get_active_route_capture
 from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm._torch.utils import (
     AuxStreamType,
@@ -93,9 +96,20 @@ from tensorrt_llm._torch.utils import (
     is_nvfp4_marlin_enabled,
     is_torch_compiling,
 )
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
+from tensorrt_llm.bindings.internal.thop import BufferKind
+from tensorrt_llm.functional import AllReduceStrategy, PositionEmbeddingType
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
+from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Mode
 
 from ._mla import Glm52MLA
-from .ops.moe.megamoe import RubinMegaMoE, create_rubin_moe
+from ._mtp_config import resolve_experts_quant_config
+from .kernels.moe.constants import GEN_TOKEN_BUCKETS
+from .ops.moe.megamoe import glm_route_quant_nvfp4, glm_topk_reduce_add_rmsnorm
+from .weights import GlmMegaMoEWeights
 
 
 @torch.compile(dynamic=True)
@@ -289,14 +303,11 @@ class Glm52Gate(Linear):
 
         assert not apply_routing, "Glm52Gate routing is called inside MoE"
 
-        # NOTE: e_score_correction_bias belongs in this gate class but is required by the routing impl.
-        self.routing_impl = Deepseekv3RoutingImpl(
-            top_k=top_k,
-            n_group=n_group,
-            topk_group=topk_group,
-            routed_scaling_factor=routed_scaling_factor,
-            is_fused=fuse_routing_kernel,
-        )
+        self.top_k = top_k
+        self.n_group = n_group
+        self.topk_group = topk_group
+        self.routed_scaling_factor = routed_scaling_factor
+        self.fuse_routing_kernel = fuse_routing_kernel
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._locality_domain_weight_shards is not None:
@@ -339,11 +350,11 @@ class Glm52Gate(Linear):
     @property
     def routing_method(self) -> DeepSeekV3MoeRoutingMethod:
         return DeepSeekV3MoeRoutingMethod(
-            top_k=self.routing_impl.top_k,
-            n_group=self.routing_impl.n_group,
-            topk_group=self.routing_impl.topk_group,
-            routed_scaling_factor=self.routing_impl.routed_scaling_factor,
-            is_fused=self.routing_impl.is_fused,
+            top_k=self.top_k,
+            n_group=self.n_group,
+            topk_group=self.topk_group,
+            routed_scaling_factor=self.routed_scaling_factor,
+            is_fused=self.fuse_routing_kernel,
             # Pass a callable to fetch the tensor from Glm52Gate at runtime, ensuring it is on the correct device
             callable_e_score_correction_bias=lambda: self.e_score_correction_bias,
         )
@@ -353,7 +364,34 @@ class Glm52Gate(Linear):
         return self.routing_method.apply(logits)
 
     def get_experts_per_token(self):
-        return self.routing_method.top_k
+        return self.top_k
+
+
+# The fused producer writes only the live prefix. Routes of different lengths
+# must never share a tail, even across eager forwards and CUDA graph replays.
+_DIRECT_STAGE_TOPK_SLOTS: dict[
+    tuple[torch.device, int, int, bool], tuple[torch.Tensor, torch.Tensor]
+] = {}
+
+
+def _direct_routes(
+    bucket: MegaMoeLaunchBucket, rows: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    capacity = bucket.kernel.capacity
+    top_k = bucket.kernel.problem.top_k
+    device = bucket.bufs.activation.device
+    key = (device, capacity, top_k, torch.is_inference_mode_enabled())
+    slots = _DIRECT_STAGE_TOPK_SLOTS.get(key)
+    if slots is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        shape = (capacity + 1, capacity, top_k)
+        slots = (
+            torch.full(shape, -1, dtype=torch.int32, device=device),
+            torch.zeros(shape, dtype=torch.float32, device=device),
+        )
+        _DIRECT_STAGE_TOPK_SLOTS[key] = slots
+    return slots[0][rows], slots[1][rows]
 
 
 class Glm52MoE(nn.Module):
@@ -366,10 +404,9 @@ class Glm52MoE(nn.Module):
         intermediate_size: int,
         shared_expert_intermediate_size: int,
         aux_stream_dict: Dict[AuxStreamType, torch.cuda.Stream],
+        model_config: ModelConfig,
+        layer_idx: int,
         dtype: Optional[torch.dtype] = None,
-        model_config: ModelConfig = ModelConfig(),
-        override_quant_config: Optional[QuantConfig] = None,
-        layer_idx: Optional[int] = None,
         swiglu_limit_scalar: Optional[float] = None,
     ):
         super().__init__()
@@ -394,38 +431,71 @@ class Glm52MoE(nn.Module):
             use_cute_dsl_bf16_gemm=model_config.use_cute_dsl_bf16_gemm,
             locality_domain_policy=model_config.locality_domain_policy,
         )
-        # For MIXED_PRECISION, resolve the per-expert quant config (e.g. W4A8_AWQ)
-        # instead of using the ambiguous global MIXED_PRECISION config.
-        # For other cases (e.g. nvfp4, unquantized MTP layers), use
-        # override_quant_config as-is — it already encodes exclusions like MTP.
-        if (
-            override_quant_config is not None
-            and override_quant_config.quant_algo == QuantAlgo.MIXED_PRECISION
-        ):
-            expert_quant_config = self._get_experts_quant_config(model_config, layer_idx)
-        else:
-            expert_quant_config = override_quant_config
-        moe_activation = DEFAULT_MOE_ACTIVATION
-        if swiglu_limit_scalar is not None:
-            moe_activation = SwigluActivation(clamp=swiglu_limit_scalar)
-        self.experts = create_rubin_moe(
-            num_experts=num_experts,
-            routing_method=self.gate.routing_method,
-            hidden_size=hidden_size,
-            intermediate_size=intermediate_size,
-            dtype=dtype,
-            reduce_results=False,  # In both low‑latency and attention‑DP modes, FusedMoE skips the in‑op all‑reduce.
-            model_config=model_config,
-            override_quant_config=expert_quant_config,
-            aux_stream_dict=aux_stream_dict,
-            layer_idx=layer_idx,
-            # DS-R1 W4A8 is only supported through custom quantization script from
-            # examples/quantization/quantize_mixed_precision_moe.py
-            weight_loading_mode=self._expert_weight_loading_mode(expert_quant_config),
-            activation=moe_activation,
-        )
-
         self.mapping = model_config.mapping
+        self.layer_idx = layer_idx
+        self.num_experts = num_experts
+        self.workspace: SymmWorkspace | None = None
+        self.dummy_all_reduce = None
+        expert_quant_config = resolve_experts_quant_config(model_config, layer_idx)
+        if (
+            model_config.moe_backend == "MEGAMOE_CUTEDSL"
+            and expert_quant_config.layer_quant_mode.has_nvfp4()
+        ):
+            if dtype not in (None, torch.bfloat16):
+                raise ValueError(f"GLM MegaMoE expects BF16 activations, got {dtype}")
+            if model_config.moe_max_num_tokens is None or model_config.moe_max_num_tokens <= 0:
+                raise ValueError("GLM MegaMoE needs a positive moe_max_num_tokens")
+            self.moe_max_num_tokens = model_config.moe_max_num_tokens
+            self._capacity = min(self.moe_max_num_tokens, model_config.max_num_tokens)
+            self.experts = GlmMegaMoEWeights(
+                hidden=hidden_size,
+                intermediate=intermediate_size,
+                num_experts=num_experts,
+                ep_size=self.mapping.moe_ep_size,
+                ep_rank=self.mapping.moe_ep_rank,
+            )
+            self._problem = MegaMoeProblem(
+                world_size=self.mapping.moe_ep_size,
+                local_rank=self.mapping.moe_ep_rank,
+                top_k=top_k,
+                hidden=hidden_size,
+                intermediate=intermediate_size,
+                local_experts=self.experts.spec.local_experts,
+                apply_topk_in_fc1=True,
+                gate_up_clamp=swiglu_limit_scalar,
+                combine_format=os.environ.get("MEGAMOE_COMBINE_FORMAT", "bf16"),
+            )
+            # Compile non-live buckets during tuning by default. Disable only
+            # when measuring cold launches or limiting warmup work.
+            self._prime_ladder = os.environ.get("MEGAMOE_PRIME_LADDER", "1") == "1"
+            # Opt-in profiling fence, including on ranks with no local rows.
+            if os.environ.get("TRTLLM_ENABLE_DUMMY_ALLREDUCE", "0") == "1":
+                self.dummy_all_reduce = AllReduce(
+                    mapping=self.mapping, strategy=AllReduceStrategy.NCCL, dtype=dtype
+                )
+            if not model_config.skip_create_weights_in_init:
+                self.create_weights()
+        else:
+            # A draft can exclude its experts from NVFP4 or select a different backend.
+            from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
+
+            moe_activation = DEFAULT_MOE_ACTIVATION
+            if swiglu_limit_scalar is not None:
+                moe_activation = SwigluActivation(clamp=swiglu_limit_scalar)
+            self.experts = create_moe(
+                num_experts=num_experts,
+                routing_method=self.gate.routing_method,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                dtype=dtype,
+                reduce_results=False,
+                model_config=model_config,
+                override_quant_config=expert_quant_config,
+                aux_stream_dict=aux_stream_dict,
+                layer_idx=layer_idx,
+                weight_loading_mode=self._expert_weight_loading_mode(expert_quant_config),
+                activation=moe_activation,
+            )
 
         shared_quant_config = self._get_shared_experts_quant_config(model_config, layer_idx)
         # Shared experts overlap routed MoE on another stream. Disable locality
@@ -472,6 +542,26 @@ class Glm52MoE(nn.Module):
             )
         self.aux_stream = aux_stream_dict[AuxStreamType.MoeShared]
         self.event_dict = {key: torch.cuda.Event() for key in [EventType.Main, EventType.MoeShared]}
+
+    def create_weights(self) -> None:
+        """Rendezvous outside meta initialization when the loader defers weight creation."""
+        if isinstance(self.experts, GlmMegaMoEWeights) and self.workspace is None:
+            from .ops.moe.megamoe_runner import bind_glm_kernel
+
+            self.workspace = SymmWorkspace(
+                self.mapping,
+                problem=self._problem,
+                max_num_tokens=self._capacity,
+                sm=107,
+                bind_kernel=bind_glm_kernel,
+            )
+
+    def cache_derived_state(self) -> None:
+        # A GMS reader can materialize the parameters without the normal create pass.
+        self.create_weights()
+
+    def checkpoint_blocked_reason(self) -> str | None:
+        return self.workspace.checkpoint_blocked_reason() if self.workspace is not None else None
 
     def _compute_shared_expert_tp_size(
         self, intermediate_size: int, block_size: int
@@ -521,26 +611,10 @@ class Glm52MoE(nn.Module):
         return shared_tp_size, shared_output_scale
 
     @staticmethod
-    def _get_experts_quant_config(model_config, layer_idx: int) -> QuantConfig:
-        if getattr(model_config, "quant_config_dict", None) is None:
-            return model_config.quant_config
-        return model_config.quant_config_dict.get(
-            f"model.layers.{layer_idx}.mlp.experts", model_config.quant_config
-        )
-
-    @staticmethod
     def _expert_weight_loading_mode(
-        expert_quant_config: Optional[QuantConfig],
+        expert_quant_config: QuantConfig,
     ) -> MoEWeightLoadingMode:
-        # W4A8_CUSTOM only for the int4-weight-per-group experts produced by
-        # examples/quantization/quantize_mixed_precision_moe.py; everything else
-        # (including the unquantized case, where there is no expert quant config)
-        # uses VANILLA. Guard None: override_quant_config is Optional, so the
-        # resolved expert config can be None on an unquantized layer.
-        if (
-            expert_quant_config is not None
-            and expert_quant_config.layer_quant_mode.is_int4_weight_only_per_group()
-        ):
+        if expert_quant_config.layer_quant_mode.is_int4_weight_only_per_group():
             return MoEWeightLoadingMode.W4A8_CUSTOM
         return MoEWeightLoadingMode.VANILLA
 
@@ -601,6 +675,131 @@ class Glm52MoE(nn.Module):
 
         return routed_output
 
+    def _megamoe_chunk(
+        self,
+        x: torch.Tensor,
+        logits: torch.Tensor,
+        bucket: MegaMoeLaunchBucket,
+        row_offset: int,
+        defer_topk_reduce: bool,
+    ) -> torch.Tensor:
+        """The bucket is common to all ranks; how we fill its inputs is rank-local."""
+        n = x.shape[0]
+        gate = self.gate
+        bias = gate.e_score_correction_bias
+        kernel, bufs = bucket.kernel, bucket.bufs
+        capture = get_active_route_capture()
+        calibrator = get_calibrator()
+        routes = None
+        if (
+            n > 0
+            and (kernel.capacity <= 64 or kernel.capacity in GEN_TOKEN_BUCKETS)
+            and kernel.properties.supports_direct_inputs
+            and not kernel.properties.masks_invalid_routes
+            and bufs.activation_sf.shape[1] == x.shape[1] // 16
+            and gate.n_group == gate.topk_group == 1
+            and logits.shape == (n, 256)
+            and logits.dtype == bias.dtype == torch.float32
+            and x.is_contiguous()
+            and logits.is_contiguous()
+            and bias.is_contiguous()
+            and self.experts.fc31_act_scale is None
+            and capture is None
+            and not ExpertStatistic.should_record()
+            and calibrator.mode is Mode.NONE
+        ):
+            routes = _direct_routes(bucket, n)
+
+        input_scale = self.experts.fc31_input_scale
+        word = None
+        if routes is not None:
+            ids, scores = routes
+            glm_route_quant_nvfp4(
+                logits,
+                bias,
+                x,
+                input_scale,
+                gate.routed_scaling_factor,
+                scores[:n],
+                ids[:n],
+                bufs.activation[:n],
+                bufs.activation_sf[:n],
+            )
+            x, x_sf = bufs.activation, bufs.activation_sf
+            input_scale = None
+        else:
+            if n:
+                scores, ids = noaux_tc_op(
+                    logits.contiguous(),
+                    bias.contiguous(),
+                    gate.n_group,
+                    gate.topk_group,
+                    self.top_k,
+                    gate.routed_scaling_factor,
+                )
+                if capture is not None:
+                    capture.capture(self.layer_idx, ids, row_offset)
+            else:
+                ids = bufs.topk_idx_local[:0]
+                scores = bufs.topk_weights[:0]
+            ExpertStatistic.set_layer(self.layer_idx)
+            ExpertStatistic.maybe_add_info(self.num_experts, ids)
+            ids = calibrator.maybe_collect_or_replay_slots(self.num_experts, ids)
+            if self.experts.fc31_act_scale is not None:
+                x = x * self.experts.fc31_act_scale
+            if kernel.properties.masks_invalid_routes:
+                word = live_rows.current_word(x.device)
+            x_sf = None
+
+        return megamoe_cutedsl_nvfp4(
+            bucket=bucket,
+            x=x,
+            x_sf=x_sf,
+            topk_idx=ids,
+            topk_weights=scores,
+            weight_view=self.experts.weight_view,
+            num_tokens=n,
+            apply_topk_in_fc1=True,
+            input_scale=input_scale,
+            staged=routes is not None,
+            defer_topk_reduce=defer_topk_reduce,
+            live_row_word=word,
+        )
+
+    def _run_megamoe(
+        self,
+        x: torch.Tensor,
+        logits: torch.Tensor,
+        launches: tuple[tuple[FusedCommChunk, MegaMoeLaunchBucket], ...],
+        defer_topk_reduce: bool,
+    ) -> torch.Tensor:
+        single = len(launches) == 1
+        if self._prime_ladder and AutoTuner.get().is_tuning_mode:
+            assert self.workspace is not None
+            self.workspace.prime(launches[0][1], self.experts.weight_view)
+        result = None if single else torch.empty_like(x)
+        with contextlib.nullcontext() if single else live_rows.part_of_the_forward():
+            for chunk, bucket in launches:
+                start, end = chunk.offset, chunk.offset + chunk.local_tokens
+                if self.dummy_all_reduce is not None:
+                    self.dummy_all_reduce(x.new_zeros((4,), dtype=torch.float32))
+                out = self._megamoe_chunk(
+                    x if single else x[start:end],
+                    logits if single else logits[start:end],
+                    bucket,
+                    start,
+                    defer_topk_reduce,
+                )
+                if self.dummy_all_reduce is not None:
+                    self.dummy_all_reduce(x.new_zeros((4,), dtype=torch.float32))
+                if single:
+                    return out
+                # The next launch can write this same bucket's combine region.
+                assert result is not None
+                result[start:end].copy_(out)
+        assert result is not None
+        return result
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -609,8 +808,34 @@ class Glm52MoE(nn.Module):
         final_all_reduce_params: Optional[AllReduceParams] = None,
         do_finalize: Optional[bool] = True,
         defer_topk_reduce: bool = False,
-    ) -> torch.Tensor:
-        if not do_finalize:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor]:
+        launches = ()
+        routed_input = hidden_states
+        if isinstance(self.experts, GlmMegaMoEWeights):
+            if self.workspace is None:
+                raise RuntimeError("GLM MegaMoE must create its workspace before forward")
+            if not do_finalize:
+                raise ValueError("GLM fused-communication MoE requires finalization")
+            if hidden_states_fp4 is not None or hidden_states.dtype != torch.bfloat16:
+                raise ValueError("GLM MegaMoE quantizes its own BF16 input")
+            chunks = plan_fused_comm(
+                hidden_states.shape[0],
+                all_rank_num_tokens,
+                ep_size=self.mapping.moe_ep_size,
+                ep_rank=self.mapping.moe_ep_rank,
+                max_tokens=self.moe_max_num_tokens,
+            )
+            launches = tuple((c, self.workspace.select_bucket(c.max_rank_tokens)) for c in chunks)
+            local_rows = chunks[-1].offset + chunks[-1].local_tokens
+            if local_rows != hidden_states.shape[0]:
+                routed_input = hidden_states[:local_rows]
+            defer_topk_reduce = (
+                defer_topk_reduce
+                and len(launches) == 1
+                and 0 < local_rows == hidden_states.shape[0]
+                and launches[0][1].kernel.deferred_offset is not None
+            )
+        elif not do_finalize:
             assert not self.use_dp
 
         def _compute_shared_output():
@@ -625,20 +850,22 @@ class Glm52MoE(nn.Module):
             return shared_output
 
         router_logits = None
-        if self.use_dp and 33 <= hidden_states.shape[0] <= 64:
-            router_logits = self.gate(hidden_states)
+        if self.use_dp and 33 <= routed_input.shape[0] <= 64:
+            router_logits = self.gate(routed_input)
 
         def _compute_routed_output():
-            if (
-                defer_topk_reduce
-                and max(all_rank_num_tokens or [hidden_states.shape[0]])
-                <= self.experts.moe_max_num_tokens
-            ):
-                self.experts.backend.defer_next_topk_reduce(hidden_states.shape[0])
-            routed_output = self.compute_routed_output(
+            if launches:
+                logits = router_logits
+                if logits is None:
+                    logits = (
+                        self.gate(routed_input)
+                        if routed_input.shape[0]
+                        else routed_input.new_empty((0, self.num_experts), dtype=torch.float32)
+                    )
+                return self._run_megamoe(routed_input, logits, launches, defer_topk_reduce)
+            return self.compute_routed_output(
                 hidden_states, hidden_states_fp4, all_rank_num_tokens, do_finalize, router_logits
             )
-            return routed_output
 
         # NOTE: define compiled helpers at module scope to avoid defining decorators inside compiled frames
 
@@ -657,6 +884,12 @@ class Glm52MoE(nn.Module):
             shared_output = None
             routed_output = _compute_routed_output()
 
+        if launches:
+            if defer_topk_reduce:
+                return routed_output, shared_output
+            # The residual stream keeps all attention-DP rows, including padding.
+            shared_output[: routed_output.shape[0]].add_(routed_output)
+            return shared_output
         if not do_finalize:
             return [shared_output, *routed_output]
         else:
@@ -670,13 +903,6 @@ class Glm52MoE(nn.Module):
                     )
                 return final_hidden_states
             else:
-                if (
-                    defer_topk_reduce
-                    and routed_output.dim() == 3
-                    and routed_output.shape[0] == shared_output.shape[0]
-                    and routed_output.shape[-1] == shared_output.shape[-1]
-                ):
-                    return routed_output, shared_output
                 output_tensor = None
                 if not self.use_dp and self.mapping.tp_size > 1:
                     w, actual_kind = torch.ops.trtllm.allocate_output(
@@ -797,7 +1023,6 @@ class Glm52DecoderLayer(DecoderLayer):
                 * self.num_shared_experts,
                 dtype=config.torch_dtype,
                 model_config=model_config,
-                override_quant_config=quant_config,
                 aux_stream_dict=aux_stream_dict,
                 layer_idx=layer_idx,
             )
@@ -861,7 +1086,35 @@ class Glm52DecoderLayer(DecoderLayer):
             quantize_type=nvfp4_norm,
         )
         self.next_layer_layernorm: RMSNorm = None
-        self._moe_tail_fusion_ok = None
+        self._moe_tail_fusion_ok = False
+        self._moe_tail_pdl = get_env_enable_pdl()
+
+    def cache_derived_state(self) -> None:
+        """Check the consuming norm once its alias and optional input scale have been bound."""
+        norm = self.next_layer_layernorm
+        self._moe_tail_fusion_ok = False
+        if (
+            isinstance(self.mlp, Glm52MoE)
+            and isinstance(self.mlp.experts, GlmMegaMoEWeights)
+            and norm is not None
+            and IS_FLASHINFER_AVAILABLE
+            and not is_nvfp4_marlin_enabled()
+            and not (norm.is_nvfp4 and norm.nvfp4_scale is not None)
+            and not norm.use_gemma
+            and not norm.use_cuda_tile
+            and not norm.return_hp_output
+            and norm.weight.dtype == torch.bfloat16
+        ):
+            from .kernels.moe.topk_reduce_add_rmsnorm import (
+                topk_reduce_add_rmsnorm_matches_flashinfer,
+            )
+
+            self._moe_tail_fusion_ok = topk_reduce_add_rmsnorm_matches_flashinfer(
+                norm.weight.device, self.hidden_size
+            )
+
+    def post_load_weights(self) -> None:
+        self.cache_derived_state()
 
     def _get_decoder_layer_quant_config(
         self, model_config: ModelConfig[PretrainedConfig], layer_idx: int
@@ -1025,7 +1278,7 @@ class Glm52DecoderLayer(DecoderLayer):
 
         defer_tail = (
             not self.fusion_config.POST_MOE_FUSION
-            and isinstance(self.mlp.experts.backend, RubinMegaMoE)
+            and self.mlp.workspace is not None
             and self._moe_tail_fusion_applies(hidden_states, residual, spec_metadata)
         )
         hidden_states = _run_MoE(hidden_states, hidden_states_fp4=None, do_finalize=do_finalize)
@@ -1063,17 +1316,15 @@ class Glm52DecoderLayer(DecoderLayer):
                     fc2_output, all_reduce_params=moe_all_reduce_params
                 )
         elif isinstance(hidden_states, tuple):
-            from .kernels.moe.topk_reduce_add_rmsnorm import topk_reduce_add_rmsnorm
-
             plane, hidden_states = hidden_states
             norm = self.next_layer_layernorm
-            topk_reduce_add_rmsnorm(
+            glm_topk_reduce_add_rmsnorm(
                 plane,
                 hidden_states,
                 residual,
                 norm.weight,
                 norm.variance_epsilon,
-                enable_pdl=get_env_enable_pdl(),
+                enable_pdl=self._moe_tail_pdl,
             )
         else:
             if spec_metadata is not None and spec_metadata.is_layer_capture(self.layer_idx):
@@ -1088,31 +1339,7 @@ class Glm52DecoderLayer(DecoderLayer):
         residual: torch.Tensor,
         spec_metadata: Optional[SpecMetadata],
     ) -> bool:
-        """Whether this MoE forward ends with topk_reduce_add_rmsnorm: the
-        next layer's norm is the plain BF16 add + RMSNorm that RMSNorm.forward
-        runs with FlashInfer's CuTe DSL kernel, the residual is contiguous, and
-        no hidden states are captured at this layer."""
-        if self._moe_tail_fusion_ok is None:
-            norm = self.next_layer_layernorm
-            ok = (
-                norm is not None
-                and IS_FLASHINFER_AVAILABLE
-                and not is_nvfp4_marlin_enabled()
-                and not (norm.is_nvfp4 and norm.nvfp4_scale is not None)
-                and not norm.use_gemma
-                and not norm.use_cuda_tile
-                and not norm.return_hp_output
-                and norm.weight.dtype == torch.bfloat16
-            )
-            if ok:
-                from .kernels.moe.topk_reduce_add_rmsnorm import (
-                    topk_reduce_add_rmsnorm_matches_flashinfer,
-                )
-
-                ok = topk_reduce_add_rmsnorm_matches_flashinfer(
-                    norm.weight.device, self.hidden_size
-                )
-            self._moe_tail_fusion_ok = ok
+        """A captured hidden state must be materialized before the residual add."""
         return (
             self._moe_tail_fusion_ok
             and not is_torch_compiling()

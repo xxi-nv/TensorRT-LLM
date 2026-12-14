@@ -211,6 +211,30 @@ def test_glm52_high_throughput_matches(_on_sm107, monkeypatch, mode, draft_len, 
 
 
 @pytest.mark.parametrize(
+    "env, value, fields, reason",
+    [
+        ("MEGAMOE_UGPU_LAYOUT", "expert_half", {}, "MEGAMOE_UGPU_LAYOUT"),
+        ("ENABLE_PERFECT_ROUTER", "1", {}, "ENABLE_PERFECT_ROUTER"),
+        ("ENABLE_PERFECT_ROUTER", "expert_ids", {}, "ENABLE_PERFECT_ROUTER"),
+        (None, None, dict(n_group=4, topk_group=2, num_experts_per_tok=8), "n_group=4"),
+        (None, None, dict(n_group=8, topk_group=4, num_experts_per_tok=16), "top_k=16"),
+    ],
+)
+def test_glm52_high_throughput_declines_unsupported_routing(
+    _on_sm107, monkeypatch, env, value, fields, reason
+):
+    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
+    if env:
+        monkeypatch.setenv(env, value)
+    config = _model_config(_glm52_config(**fields), **_DEP16)
+    config.moe_backend = "MEGAMOE_CUTEDSL"
+    kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
+    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _llm_args("require", **kwargs))
+
+
+@pytest.mark.parametrize(
     "mapping_overrides, kv_dtype, backend, index_n_heads, missed",
     [
         (dict(enable_attention_dp=False), "nvfp4", "MEGAMOE_CUTEDSL", 32, "attention_dp=False"),

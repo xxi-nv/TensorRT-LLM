@@ -4,6 +4,7 @@
 workspaces that died, were recycled or were fenced again, and the stock run_moe takes the backend's staging."""
 
 import weakref
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -147,6 +148,7 @@ def _staging_backend(monkeypatch):
         _launch_buffers={},
         _last_staged_T={},
         _pad_mask=None,
+        apply_topk_in_fc1=False,
     ).items():
         setattr(backend, name, value)
     bufs = mm._MegaMoeBuffers(
@@ -158,17 +160,13 @@ def _staging_backend(monkeypatch):
         peer_offsets=(0,),
         topk_idx_local=torch.zeros(8, 2, dtype=torch.int32),
     )
-    launches, stage_calls = [], []
+    launches = []
     backend._build_buffers = lambda **kw: bufs
     backend._build_weight_view = lambda: None
     backend._launch_megamoe_kernel = lambda **kw: launches.append(kw)
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "megamoe_stage_routes",
-        lambda *args, **kw: stage_calls.append(args),
-        raising=False,
-    )
-    return backend, bufs, launches, stage_calls
+    stage_routes = Mock(wraps=torch.ops.trtllm.megamoe_stage_routes)
+    monkeypatch.setattr(torch.ops.trtllm, "megamoe_stage_routes", stage_routes)
+    return backend, bufs, launches, stage_routes.call_args_list
 
 
 def _run(backend, ids, weights, x, x_sf):

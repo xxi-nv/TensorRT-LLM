@@ -17,11 +17,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import List, Optional, Protocol, Tuple
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, List, Literal, Optional, Protocol, Tuple
 
 import torch
 import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+        MegaMoeKernelProperties,
+    )
+
+MegaMoEUgpuWeightLayout = Literal["none", "expert_half", "n_split"]
 
 
 class _WeightLayout(Protocol):
@@ -52,7 +59,8 @@ class MegaMoECuteDslWeightView:
     # (each byte holds 2 packed fp4 along K). The kernel-input prep in the
     # runner transposes the last two dims to a K-major ``(slots, K_bytes, N)``
     # VIEW (K stays stride-1) before the kernel call.
-    # Storage shapes registered in ``NVFP4MegaMoECuteDslMethod.create_weights``.
+    # For n_split, the four byte planes use two die-major banks with half the
+    # rows per slot. The three FP32 scale vectors still use logical slots.
     fc1_weight: torch.Tensor  # uint8 storage (slots, expand_intermediate, hidden//2)
     # FP8 atom-swizzled per-slot blocked scale, flattened to 1-D per slot.
     fc1_weight_sf: torch.Tensor  # uint8 storage (slots, fc1_sf_flat_size)
@@ -104,7 +112,7 @@ class MegaMoeBuffers:
     activation: torch.Tensor  # (max_T, hidden // 2) uint8 (NVFP4 packed)
     activation_sf: torch.Tensor  # (max_T, sf_bytes_per_row) uint8 (FP8 SF)
     topk_weights: torch.Tensor  # (max_T, top_k) float32
-    combine_output: torch.Tensor  # (max_T, top_k, hidden) bf16
+    combine_output: torch.Tensor  # (max_T, 1, hidden) bf16
     shared_workspace: torch.Tensor  # (shared_ws_bytes,) uint8
     peer_offsets: Tuple[int, ...]  # length == world_size; (0,) for single-rank
     topk_idx_local: torch.Tensor  # (max_T, top_k), int32 on Rubin, otherwise int64
@@ -359,102 +367,298 @@ def stage_megamoe_inputs(
     )
 
 
-def run_cutedsl_megamoe(
+def prepare_cutedsl_megamoe_nvfp4(
     *,
     bufs: MegaMoeBuffers,
     x: torch.Tensor,
     x_sf: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    weight_view: MegaMoECuteDslWeightView,
     num_tokens: int,
     top_k: int,
-    hidden: int,
-    intermediate: int,
-    local_experts: int,
-    output_dtype: torch.dtype,
-    world_size: int,
-    local_rank: int,
-    launch_max_T: int,
-    launch: Callable,
     stage_inputs: Callable = stage_megamoe_inputs,
     direct_inputs_eligible: bool = False,
     routes_staged: bool = False,
     activation_staged: bool = False,
     payload_staged: bool = False,
-    staged: bool = False,
     replica_plan=None,
-    before_launch=None,
     live_row_word: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Stage one lockstep bucket and run its fused expert collective, including on idle ranks.
+) -> MegaMoeBuffers:
+    """Stage missing planes. An exact-size generation kernel may read caller storage."""
+    direct = (
+        direct_inputs_eligible
+        and x.shape == bufs.activation.shape
+        and x_sf.shape == bufs.activation_sf.shape
+        and x.is_contiguous()
+        and x_sf.is_contiguous()
+    )
+    direct_routes = (
+        direct
+        and topk_idx.shape == topk_weights.shape == bufs.topk_weights.shape
+        and topk_idx.dtype == bufs.topk_idx_local.dtype
+        and topk_weights.dtype == torch.float32
+        and topk_idx.device == topk_weights.device == x.device
+        and topk_idx.is_contiguous()
+        and topk_weights.is_contiguous()
+        and topk_idx.data_ptr() % 16 == topk_weights.data_ptr() % 16 == 0
+    )
+    if routes_staged:
+        if not direct and not activation_staged and num_tokens:
+            bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
+            bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
+    elif not direct_routes:
+        stage_inputs(
+            bufs=bufs,
+            x=x,
+            x_sf=x_sf,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            stage_activation=not direct and not activation_staged,
+            stage_weights=not payload_staged,
+            replica_plan=replica_plan,
+            live_row_word=live_row_word,
+        )
+    if not direct:
+        return bufs
+    return replace(
+        bufs,
+        activation=x,
+        activation_sf=x_sf,
+        topk_idx_local=topk_idx if direct_routes else bufs.topk_idx_local,
+        topk_weights=topk_weights if direct_routes else bufs.topk_weights,
+    )
 
-    A producer may hand in the complete staged bucket, or just its live rows.
-    Generation tactics may also read exact-sized caller tensors directly. The
-    launcher owns its tactic, primed kernel, stream waits and output reduction.
-    """
-    if staged:
-        activation, activation_sf, ids, weights = x, x_sf, topk_idx, topk_weights
-        using_bucket = True
-    else:
-        direct = (
-            direct_inputs_eligible
-            and x.shape == bufs.activation.shape
-            and x_sf.shape == bufs.activation_sf.shape
-            and x.is_contiguous()
-            and x_sf.is_contiguous()
-        )
-        direct_routes = (
-            direct
-            and topk_idx.shape == topk_weights.shape == (launch_max_T, top_k)
-            and topk_idx.dtype == bufs.topk_idx_local.dtype
-            and topk_weights.dtype == torch.float32
-            and topk_idx.device == topk_weights.device == x.device
-            and topk_idx.is_contiguous()
-            and topk_weights.is_contiguous()
-            and topk_idx.data_ptr() % 16 == topk_weights.data_ptr() % 16 == 0
-        )
-        if routes_staged:
-            if not direct and not activation_staged and num_tokens:
-                bufs.activation[:num_tokens].copy_(x.view(torch.uint8), non_blocking=True)
-                bufs.activation_sf[:num_tokens].copy_(x_sf.view(torch.uint8), non_blocking=True)
-        elif not direct_routes:
-            stage_inputs(
-                bufs=bufs,
-                x=x,
-                x_sf=x_sf,
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_tokens=num_tokens,
-                top_k=top_k,
-                stage_activation=not direct and not activation_staged,
-                stage_weights=not payload_staged,
-                replica_plan=replica_plan,
-                live_row_word=live_row_word,
-            )
-        activation, activation_sf = (x, x_sf) if direct else (bufs.activation, bufs.activation_sf)
-        ids, weights = (
-            (topk_idx, topk_weights) if direct_routes else (bufs.topk_idx_local, bufs.topk_weights)
-        )
-        using_bucket = not direct
 
-    return launch(
-        activation=activation,
-        activation_sf=activation_sf,
-        topk_idx=ids,
-        topk_weights=weights,
-        weight_view=weight_view,
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MegaMoeProblem:
+    """Layer constants that must agree between the workspace probe and every launch."""
+
+    world_size: int
+    local_rank: int
+    top_k: int
+    hidden: int
+    intermediate: int
+    local_experts: int
+    apply_topk_in_fc1: bool
+    combine_format: str = "bf16"
+    gate_up_clamp: float | None = None
+    situ_beta: float | None = None
+    situ_linear_beta: float | None = None
+    swiglu_alpha: float | None = None
+    swiglu_beta: float | None = None
+    ugpu_weight_layout: MegaMoEUgpuWeightLayout = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class MegaMoeKernel:
+    """A fixed tactic's size and device entry point. Only the kernel writes the buffers."""
+
+    problem: MegaMoeProblem
+    capacity: int
+    in_kernel_fc2_reduce: bool
+    properties: MegaMoeKernelProperties
+    run: Callable[[MegaMoeKernel, MegaMoeBuffers, MegaMoECuteDslWeightView, int, bool], None]
+    # Byte offset of a row-major BF16 [capacity, top_k, hidden] plane, if supported.
+    deferred_offset: int | None = None
+    fused_staging: bool = field(
+        default_factory=lambda: hasattr(torch.ops.trtllm, "megamoe_stage_inputs")
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MegaMoeLaunchBucket:
+    kernel: MegaMoeKernel
+    bufs: MegaMoeBuffers
+    weight_cache: dict
+    buffer_cache: dict | None
+
+
+def bind_cutedsl_megamoe_nvfp4(
+    problem: MegaMoeProblem, capacity: int, in_kernel_fc2_reduce: bool
+) -> MegaMoeKernel:
+    from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+        query_megamoe_kernel_properties,
+    )
+
+    properties = query_megamoe_kernel_properties(
+        world_size=problem.world_size,
+        num_topk=problem.top_k,
+        num_experts_per_rank=problem.local_experts,
+        hidden_size=problem.hidden,
+        intermediate_size_per_partition=problem.intermediate,
+        expand_intermediate_size_per_partition=2 * problem.intermediate,
+        max_tokens_per_rank=capacity,
+        apply_topk_in_fc1=problem.apply_topk_in_fc1,
+        gate_up_clamp=problem.gate_up_clamp,
+        swiglu_alpha=problem.swiglu_alpha,
+        swiglu_beta=problem.swiglu_beta,
+        situ_beta=problem.situ_beta,
+        situ_linear_beta=problem.situ_linear_beta,
+        in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+        combine_format=problem.combine_format,
+        ugpu_weight_layout=problem.ugpu_weight_layout,
+    )
+    return MegaMoeKernel(problem, capacity, in_kernel_fc2_reduce, properties, _run_nvfp4_kernel)
+
+
+def _run_nvfp4_kernel(
+    kernel: MegaMoeKernel,
+    bufs: MegaMoeBuffers,
+    weights: MegaMoECuteDslWeightView,
+    num_tokens: int,
+    defer_topk_reduce: bool,
+) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    problem = kernel.problem
+    run = (
+        torch.ops.trtllm.cute_dsl_megamoe_nvfp4_blackwell
+        if torch.compiler.is_compiling()
+        else op.run_cute_dsl_megamoe_nvfp4_blackwell
+    )
+    run(
+        activation=bufs.activation.view(torch.float4_e2m1fn_x2),
+        activation_sf=bufs.activation_sf.view(torch.float8_e4m3fn),
+        topk_idx=bufs.topk_idx_local,
+        topk_weights=bufs.topk_weights,
+        **weights.kernel_operands(),
         combine_output=bufs.combine_output,
         shared_workspace=bufs.shared_workspace,
-        world_size=world_size,
-        local_rank=local_rank,
-        top_k=top_k,
-        hidden=hidden,
-        peer_offsets=bufs.peer_offsets,
+        world_size=problem.world_size,
+        local_rank=problem.local_rank,
+        num_topk=problem.top_k,
+        num_experts_per_rank=problem.local_experts,
+        hidden_size=problem.hidden,
+        intermediate_size_per_partition=problem.intermediate,
+        expand_intermediate_size_per_partition=2 * problem.intermediate,
+        max_tokens_per_rank=kernel.capacity,
+        peer_offsets=list(bufs.peer_offsets),
+        apply_topk_in_fc1=problem.apply_topk_in_fc1,
+        gate_up_clamp=problem.gate_up_clamp,
+        swiglu_alpha=problem.swiglu_alpha,
+        swiglu_beta=problem.swiglu_beta,
+        act_alpha=problem.situ_beta,
+        act_beta=problem.situ_linear_beta,
+        in_kernel_fc2_reduce=kernel.in_kernel_fc2_reduce,
+        combine_format=problem.combine_format,
+        ugpu_weight_layout=problem.ugpu_weight_layout,
         num_tokens=num_tokens,
-        output_dtype=output_dtype,
-        launch_max_T=launch_max_T,
-        replica_plan=replica_plan,
-        staged_inputs=using_bucket,
-        before_launch=before_launch,
     )
+
+
+def run_cutedsl_megamoe_nvfp4(
+    *,
+    bucket: MegaMoeLaunchBucket,
+    x: torch.Tensor,
+    x_sf: torch.Tensor | None,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    weight_view: MegaMoECuteDslWeightView,
+    num_tokens: int,
+    apply_topk_in_fc1: bool,
+    input_scale: torch.Tensor | None = None,
+    staged: bool = False,
+    defer_topk_reduce: bool = False,
+    live_row_word: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Stage and launch once, including idle ranks. The result aliases the bucket."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    kernel, bufs = bucket.kernel, bucket.bufs
+    problem = kernel.problem
+    if not 0 <= num_tokens <= kernel.capacity:
+        raise ValueError(f"MegaMoE cannot fit {num_tokens} rows in bucket {kernel.capacity}")
+    if apply_topk_in_fc1 != problem.apply_topk_in_fc1:
+        raise ValueError("Routing weight placement does not match the bound MegaMoE kernel")
+    plane = None
+    if defer_topk_reduce:
+        offset = kernel.deferred_offset
+        if offset is None or not num_tokens or not apply_topk_in_fc1 or kernel.in_kernel_fc2_reduce:
+            raise ValueError("This MegaMoE launch cannot return a weighted top-k plane")
+        size = kernel.capacity * problem.top_k * problem.hidden * torch.bfloat16.itemsize
+        if (
+            offset < 0
+            or offset % torch.bfloat16.itemsize
+            or offset + size > bufs.shared_workspace.numel()
+        ):
+            raise ValueError("MegaMoE deferred plane exceeds the symmetric workspace")
+        plane = bufs.shared_workspace[offset : offset + size].view(torch.bfloat16)
+    if staged:
+        if x_sf is None or input_scale is not None or live_row_word is not None:
+            raise ValueError(
+                "Fully staged MegaMoE inputs must include packed rows and final routes"
+            )
+        if x is not bufs.activation or x_sf is not bufs.activation_sf:
+            raise ValueError("Staged MegaMoE activations must belong to the selected bucket")
+        if topk_idx.shape != topk_weights.shape or topk_idx.shape != bufs.topk_weights.shape:
+            raise ValueError("Staged MegaMoE inputs must cover the entire launch bucket")
+        if topk_idx is bufs.topk_idx_local and topk_weights is bufs.topk_weights:
+            inputs = bufs
+        elif kernel.properties.supports_direct_inputs:
+            inputs = replace(bufs, topk_idx_local=topk_idx, topk_weights=topk_weights)
+        else:
+            raise ValueError("This MegaMoE kernel must read the bucket's own staged routes")
+    elif x_sf is None:
+        if input_scale is None or x.dtype != torch.bfloat16:
+            raise ValueError("BF16 MegaMoE input requires an NVFP4 input scale")
+        if x.shape[0] != num_tokens or topk_idx.shape[0] != num_tokens:
+            raise ValueError("BF16 MegaMoE activations and routes must contain num_tokens rows")
+        if num_tokens and problem.hidden % 64 == 0 and kernel.fused_staging:
+            torch.ops.trtllm.megamoe_stage_inputs(
+                x.contiguous(),
+                input_scale,
+                bufs.activation[:num_tokens],
+                bufs.activation_sf[:num_tokens],
+                topk_idx,
+                topk_weights,
+                bufs.topk_idx_local,
+                bufs.topk_weights,
+                live_row_word,
+            )
+        else:
+            if num_tokens:
+                packed, sf = torch.ops.trtllm.fp4_quantize(
+                    x.contiguous(), input_scale, 16, False, False
+                )
+                bufs.activation[:num_tokens].copy_(packed.view(torch.uint8))
+                raw_cols = problem.hidden // 16
+                dst = bufs.activation_sf[:num_tokens]
+                dst[:, :raw_cols].copy_(sf.view(torch.uint8).view(num_tokens, raw_cols))
+                if raw_cols < dst.shape[1]:
+                    dst[:, raw_cols:].zero_()
+            torch.ops.trtllm.megamoe_stage_routes(
+                topk_idx, topk_weights, bufs.topk_idx_local, bufs.topk_weights, live_row_word
+            )
+        inputs = bufs
+    else:
+        if input_scale is not None:
+            raise ValueError("Packed MegaMoE inputs already have NVFP4 block scales")
+        inputs = prepare_cutedsl_megamoe_nvfp4(
+            bufs=bufs,
+            x=x,
+            x_sf=x_sf,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_tokens=num_tokens,
+            top_k=problem.top_k,
+            direct_inputs_eligible=(
+                num_tokens == kernel.capacity
+                and kernel.properties.supports_direct_inputs
+                and live_row_word is None
+            ),
+            live_row_word=live_row_word,
+        )
+    if kernel.in_kernel_fc2_reduce and num_tokens:
+        bufs.combine_output[:num_tokens].zero_()
+    op.set_active_megamoe_cute_weight_cache(bucket.weight_cache)
+    op.set_active_megamoe_cute_buffer_cache(bucket.buffer_cache if inputs is bufs else None)
+    try:
+        kernel.run(kernel, inputs, weight_view, num_tokens, defer_topk_reduce)
+    finally:
+        op.set_active_megamoe_cute_weight_cache(None)
+        op.set_active_megamoe_cute_buffer_cache(None)
+    if plane is not None:
+        return plane.view(kernel.capacity, problem.top_k, problem.hidden)[:num_tokens]
+    return bufs.combine_output[:num_tokens].squeeze(1)

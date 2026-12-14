@@ -18,70 +18,116 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_megamoe_local_runner import _run, _staging_backend
 
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.megamoe_local.local_impl import (
-    MegaMoECuteDslLocal,
-    _route_quant_key,
-)
-from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
-from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.moe.megamoe_local import local_impl
 
 pytestmark = pytest.mark.cpu_only
 
 
-def _backend():
-    backend = MegaMoECuteDslLocal.__new__(MegaMoECuteDslLocal)
-    torch.nn.Module.__init__(backend)
-    return backend
-
-
-def test_prestaged_route_quant_hands_the_scheduler_the_registered_bucket_views(monkeypatch):
-    backend = _backend()
-    backend.routing_method = SimpleNamespace(routing_impl=SimpleNamespace(top_k=2))
-    backend._maxt_buckets = (4,)
-    backend.tactic_autotune = False
-    backend._active_launch_max_tokens = 4
-    bufs = SimpleNamespace(
-        topk_idx_local=torch.empty(4, 2, dtype=torch.int32),
-        topk_weights=torch.empty(4, 2),
-        activation=torch.empty(4, 32, dtype=torch.uint8),
-        activation_sf=torch.empty(4, 4, dtype=torch.uint8),
+def _operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        torch.tensor([[1, 0], [0, 1], [0, 1]], dtype=torch.int32),
+        torch.tensor([[0.75, 0.25], [0.125, 0.875], [0.5, 0.5]], dtype=torch.float32),
+        torch.arange(3 * 32, dtype=torch.uint8).reshape(3, 32),
+        torch.arange(3 * 4, dtype=torch.uint8).reshape(3, 4),
     )
-    monkeypatch.setattr(backend, "_acquire_buffers", lambda **kwargs: bufs)
-    x, logits = torch.empty(3, 64, dtype=torch.bfloat16), torch.empty(3, 4)
-    staged = (
-        bufs.topk_idx_local[:3],
-        bufs.topk_weights[:3],
-        bufs.activation[:3],
-        bufs.activation_sf[:3],
+
+
+@pytest.mark.parametrize("routing", ["unfused", "routeq", "prestaged"])
+def test_pad_mask_applies_to_one_launch_without_changing_the_activation(
+    monkeypatch: pytest.MonkeyPatch, routing: str
+) -> None:
+    backend, _, launches, stage_calls = _staging_backend(monkeypatch)
+    ids, weights, activation, sf = _operands()
+    rows = len(ids)
+    backend._prestaged_route_quant = None
+    backend.routing_method = SimpleNamespace(
+        experts_per_token=2,
+        routing_impl=SimpleNamespace(top_k=2, routed_scaling_factor=1.0),
+        e_score_correction_bias=torch.zeros(2),
     )
-    backend._prestaged_route_quant = (_route_quant_key(x, logits), staged)
+    backend._route_quant_port_enabled = backend._route_quant_split_tail_enabled = False
+    backend._route_quant_empty_stage = {}
+    backend.fc31_input_scale = torch.ones(1)
+    staged_masks: list[torch.Tensor | None] = []
 
-    result = backend.try_fused_route_quant(x, logits)
+    def stage(
+        _scores: torch.Tensor,
+        _bias: torch.Tensor,
+        _x: torch.Tensor,
+        _scale: torch.Tensor,
+        _top_k: int,
+        _factor: float,
+        rows0: int,
+        ids_out: torch.Tensor,
+        weights_out: torch.Tensor,
+        fp4_out: torch.Tensor,
+        sf_out: torch.Tensor,
+        *_empty: torch.Tensor,
+        pad_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Stand in for the fused CUDA producer, before the shared backend reads the bucket."""
+        staged_masks.append(pad_mask)
+        ids_out.fill_(-1)[:rows0].copy_(ids)
+        weights_out.zero_()[:rows0].copy_(weights)
+        fp4_out[:rows0].copy_(activation)
+        sf_out[:rows0].copy_(sf)
+        if pad_mask is not None:
+            pad = pad_mask.bool()
+            ids_out[:rows0][pad] = -1
+            weights_out[:rows0][pad] = 0
 
-    assert result.token_selected_experts is staged[0] and result.token_final_scales is staged[1]
-    assert result.x is staged[2] and result.x_sf is staged[3]
-    assert backend._prestaged[0] is bufs.topk_idx_local
-    assert all(actual is expected for actual, expected in zip(backend._prestaged[1:], staged))
-    assert backend._quantized_into.activation is bufs.activation
-    assert backend._quantized_into.x is result.x
-    assert backend._prestaged_route_quant is None
-
-
-def test_unfused_route_masks_padding_before_the_launch_and_consumes_the_mask(monkeypatch):
-    backend = _backend()
-    backend.apply_topk_in_fc1 = False
-    backend.set_pad_mask(torch.tensor([0, 1], dtype=torch.uint8))
-    ctx = MoERunContext(
-        token_selected_experts=torch.tensor([[2, 1], [1, 3]], dtype=torch.int32),
-        token_final_scales=torch.tensor([[0.5, 0.5], [0.75, 0.25]]),
-        x=torch.empty(2, 32, dtype=torch.bfloat16),
-        x_sf=None,
+    monkeypatch.setattr(backend, "_route_quant_decline_reason", lambda x, logits: None)
+    monkeypatch.setattr(
+        local_impl, "family_ops", lambda: SimpleNamespace(noaux_tc_fp4_quantize_stage_out=stage)
     )
-    monkeypatch.setattr(TrtllmCutedslMegaMoeNvfp4Impl, "run_moe", lambda self, ctx, **kwargs: ctx)
+    x, logits = torch.zeros(rows, 64, dtype=torch.bfloat16), torch.zeros(rows, 2)
 
-    masked = backend.run_moe(ctx)
-    assert masked.token_selected_experts.tolist() == [[2, 1], [-1, -1]]
-    assert masked.token_final_scales.tolist() == [[0.5, 0.5], [0.0, 0.0]]
-    assert backend.run_moe(ctx) is ctx
-    assert ctx.token_selected_experts[1].tolist() == [1, 3]
+    def run() -> None:
+        if routing == "unfused":
+            _run(backend, ids, weights, x, None)
+            return
+        staged = backend.try_fused_route_quant(x, logits)
+        assert staged is not None
+        _run(
+            backend, staged.token_selected_experts, staged.token_final_scales, staged.x, staged.x_sf
+        )
+
+    if routing == "unfused":
+        # With no cached bucket, the BF16 path quantizes separately before staging routes.
+        backend._local_staging_cache = {}
+        monkeypatch.setattr(backend, "quantize_input", lambda x: (activation, sf))
+    elif routing == "prestaged":
+        # The shared-expert path prestages before the experts' pad-mask hook.
+        backend.prestage_route_quant(x, logits, rows)
+    mask = torch.tensor([0, 1, 0], dtype=torch.uint8)
+    backend.set_pad_mask(mask)
+    run()
+    (launch,) = launches
+    assert launch["num_tokens"] == rows
+    assert launch["topk_idx"][:rows].tolist() == [[1, 0], [-1, -1], [0, 1]]
+    assert launch["topk_weights"][:rows].tolist() == [[0.75, 0.25], [0.0, 0.0], [0.5, 0.5]]
+    assert torch.equal(launch["activation"][:rows], activation)
+    assert torch.equal(launch["activation_sf"][:rows], sf)
+    if routing == "prestaged":
+        assert staged_masks == [None]
+    elif routing == "routeq":
+        (staged_mask,) = staged_masks
+        assert staged_mask is not None and torch.equal(staged_mask, mask)
+        assert not stage_calls
+
+    # The same input addresses on the next step must not reuse the masked routes.
+    run()
+    assert launches[1]["topk_idx"][1].tolist() == [0, 1]
+    assert launches[1]["topk_weights"][1].tolist() == [0.125, 0.875]
+
+
+def test_wrong_size_mask_is_rejected_and_discarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend, _, launches, _ = _staging_backend(monkeypatch)
+    backend.set_pad_mask(torch.ones(4, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="pad mask has 4 rows, the launch 3"):
+        _run(backend, *_operands())
+    assert not launches
+    _run(backend, *_operands())
+    assert len(launches) == 1

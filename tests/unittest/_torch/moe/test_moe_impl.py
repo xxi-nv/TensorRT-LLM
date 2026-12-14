@@ -14,7 +14,6 @@
 # limitations under the License.
 """MoE implementation unit tests."""
 
-import ast
 import collections
 import dataclasses
 import importlib
@@ -483,6 +482,7 @@ def _dummy_allreduce_moe(
         apply_router_weight_on_input=False,
         enable_dummy_allreduce=enabled,
         dummy_allreduce=lambda: events.append("allreduce"),
+        layer_idx=0,
         layer_load_balancer=None,
         num_slots=4,
         _enable_perfect_router_expert_ids=False,
@@ -552,80 +552,6 @@ def test_fused_comm_dummy_allreduce_brackets_every_chunk(
         assert events == chunk_events * num_chunks
         assert chunk_sizes == _split_chunk(num_tokens, num_chunks)
         torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
-
-
-@pytest.fixture
-def rubin_fused_comm_scheduler_type() -> type:
-    # Importing the GLM Rubin target loads its SM107 native library. Execute just its scheduler
-    # class on top of the real shared scheduler, so this CPU test needs neither.
-    source = (
-        Path(__file__).resolve().parents[4]
-        / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa"
-        / "glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/megamoe.py"
-    )
-    tree = ast.parse(source.read_text())
-    scheduler = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "RubinFusedCommScheduler"
-    )
-    namespace = {
-        "FusedCommMoEScheduler": FusedCommMoEScheduler,
-        "MoERunContext": MoERunContext,
-        "get_active_route_capture": lambda: None,
-        "ExpertStatistic": SimpleNamespace(should_record=lambda: False),
-        "get_calibrator": lambda: SimpleNamespace(mode=None),
-        "Mode": SimpleNamespace(NONE=None),
-    }
-    exec(compile(ast.Module(body=[scheduler], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["RubinFusedCommScheduler"]
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("enabled", [False, True])
-def test_fused_comm_dummy_allreduce_covers_forward_chunk_override(
-    monkeypatch: pytest.MonkeyPatch, rubin_fused_comm_scheduler_type: type, enabled: bool
-) -> None:
-    """A rank on the GLM Rubin direct stage and an idle rank issue the same debug collectives."""
-    scheduler_module = importlib.import_module(FusedCommMoEScheduler.__module__)
-    monkeypatch.setattr(scheduler_module, "_record_routes", lambda moe, routes, slots: routes)
-    monkeypatch.setattr(scheduler_module, "get_active_route_capture", lambda: None)
-    token_counts = (5, 0)
-    num_chunks = 3
-
-    rank_events = []
-    for rank, num_tokens in enumerate(token_counts):
-        events = []
-        stage = SimpleNamespace(
-            topk_idx=torch.zeros((2, 1), dtype=torch.int32),
-            topk_weights=torch.ones((2, 1)),
-        )
-        prepare_direct_stage = Mock(return_value=stage)
-        moe = _dummy_allreduce_moe(
-            rank,
-            enabled,
-            events,
-            prepare_direct_stage=prepare_direct_stage,
-            route_and_quantize_into=lambda *args: stage,
-            quantize_input_into=lambda x, stage: events.append("quantize_into") or (x, None),
-            set_adaptive_launch_tokens=Mock(),
-        )
-        x, output = _run_dummy_allreduce_scheduler(
-            rubin_fused_comm_scheduler_type(moe), token_counts
-        )
-
-        assert prepare_direct_stage.call_count == (num_chunks if num_tokens else 0)
-        torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
-        rank_events.append(events)
-
-    def expected(quantize: str) -> List[str]:
-        chunk_events = [quantize, "run_moe"]
-        if enabled:
-            chunk_events = ["allreduce", *chunk_events, "allreduce"]
-        return chunk_events * num_chunks
-
-    # Rank 0 runs the direct stage; the idle rank 1 falls back to the base path.
-    assert rank_events == [expected("quantize_into"), expected("quantize")]
 
 
 @pytest.mark.cpu_only
@@ -4864,7 +4790,6 @@ def _fused_comm_scheduler(
     enable_attention_dp: bool = False,
     reduce_results: bool = False,
     accepts_global_routed_output: bool = False,
-    run_moe_reuses_buffers: bool = False,
 ) -> FusedCommMoEScheduler:
     mapping = Mapping(
         world_size=tp_size,
@@ -4882,6 +4807,9 @@ def _fused_comm_scheduler(
             "accepts_global_routed_output",
             "mapping",
             "backend",
+            "repeat_idx",
+            "repeat_count",
+            "enable_dummy_allreduce",
         ]
     )
     moe.parallel_size = tp_size
@@ -4889,10 +4817,10 @@ def _fused_comm_scheduler(
     moe.reduce_results = reduce_results
     moe.accepts_global_routed_output = accepts_global_routed_output
     moe.mapping = mapping
-    # ``forward`` reads the declaration off the backend before it chunks.
-    moe.backend = SimpleNamespace(
-        input_requirement=MoEInputRequirement(run_moe_reuses_buffers=run_moe_reuses_buffers)
-    )
+    moe.repeat_idx = 0
+    moe.repeat_count = 1
+    moe.enable_dummy_allreduce = False
+    moe.backend = SimpleNamespace()
     return FusedCommMoEScheduler(moe)
 
 
@@ -4970,8 +4898,10 @@ def test_fused_comm_forward_returns_what_the_caller_reduces(
         )
         monkeypatch.setattr(
             scheduler,
-            "_run_chunks",
-            lambda *args, **kwargs: list(global_output.clone().split([3, 2])),
+            "_forward_chunk",
+            lambda x, logits, *, row_offset, **kwargs: global_output[
+                row_offset : row_offset + x.shape[0]
+            ],
         )
         outputs.append(
             scheduler.forward(
@@ -4994,23 +4924,80 @@ def test_fused_comm_forward_returns_what_the_caller_reduces(
 
 
 @pytest.mark.cpu_only
-def test_fused_comm_forward_refuses_a_backend_that_reuses_its_buffers() -> None:
-    """``_run_chunks`` keeps the tensor each chunk returned, so a backend whose
-    next ``run_moe`` overwrites it would collect the same storage for every
-    chunk. Only ``ExternalCommMoEScheduler`` copies chunks out; here the
-    combination is a named refusal rather than the last chunk's rows repeated."""
-    scheduler = _fused_comm_scheduler(rank=0, run_moe_reuses_buffers=True)
+@pytest.mark.parametrize(
+    "token_counts,chunk_sizes,output_dtype,reuse_declared",
+    [
+        ((128, 128), (64, 64), None, False),
+        ((128, 65), (33, 32), torch.float32, True),
+        ((128, 1), (1, 0), None, False),
+    ],
+)
+def test_fused_comm_forward_assembles_chunks_before_the_backend_overwrites_them(
+    token_counts: tuple[int, int],
+    chunk_sizes: tuple[int, ...],
+    output_dtype: torch.dtype | None,
+    reuse_declared: bool,
+) -> None:
+    x = torch.arange(max(token_counts), dtype=torch.bfloat16).reshape(-1, 1)
+    combine_output = torch.empty((64, 1), dtype=output_dtype or x.dtype)
+    launched = []
 
-    with pytest.raises(NotImplementedError, match="run_moe_reuses_buffers"):
-        scheduler.forward(
-            torch.randn(5, 16, dtype=torch.bfloat16),
-            torch.randn(5, 8),
-            do_finalize=True,
-            output_dtype=torch.bfloat16,
-            all_rank_num_tokens=None,
-            use_dp_padding=None,
-            input_ids=None,
-        )
+    def run_moe(ctx: MoERunContext) -> torch.Tensor:
+        n = ctx.x.shape[0]
+        launched.append(n)
+        assert ctx.output_dtype == combine_output.dtype
+        # Even an idle rank launches the kernel and can reuse its workspace.
+        combine_output.fill_(-1)
+        output = combine_output[:n]
+        output.copy_(ctx.x + 1)
+        return output
+
+    moe = _dummy_allreduce_moe(
+        1,
+        False,
+        [],
+        run_moe=run_moe,
+        input_requirement=MoEInputRequirement(run_moe_reuses_buffers=reuse_declared),
+    )
+    moe.moe_max_num_tokens = 64
+    output = FusedCommMoEScheduler(moe).forward(
+        x,
+        torch.zeros((x.shape[0], 4)),
+        do_finalize=True,
+        output_dtype=output_dtype,
+        all_rank_num_tokens=list(token_counts),
+        use_dp_padding=True,
+        input_ids=None,
+    )
+    assert tuple(launched) == chunk_sizes
+    expected = (x[: token_counts[1]] + 1).to(combine_output.dtype)
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+@pytest.mark.cpu_only
+def test_fused_comm_forward_returns_the_single_chunk_deferred_output_without_copy() -> None:
+    deferred = torch.ones((2, 3, 8), dtype=torch.bfloat16)
+    moe = _dummy_allreduce_moe(rank=0, enabled=False, events=[], run_moe=lambda ctx: deferred)
+    _, output = _run_dummy_allreduce_scheduler(FusedCommMoEScheduler(moe), (2, 1))
+    assert output is deferred
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "second_shape,error",
+    [
+        ((1, 8), "chunk has 2 rows, but its output has shape"),
+        ((2, 1), "chunks must return the same output layout"),
+    ],
+)
+def test_fused_comm_forward_rejects_broadcastable_chunk_outputs(
+    second_shape: tuple[int, int], error: str
+) -> None:
+    # copy_ would silently repeat the second chunk's only row or column.
+    chunks = iter((torch.zeros(2, 8), torch.zeros(second_shape)))
+    moe = _dummy_allreduce_moe(rank=0, enabled=False, events=[], run_moe=lambda ctx: next(chunks))
+    with pytest.raises(RuntimeError, match=error):
+        _run_dummy_allreduce_scheduler(FusedCommMoEScheduler(moe), (4, 4))
 
 
 @pytest.mark.cpu_only

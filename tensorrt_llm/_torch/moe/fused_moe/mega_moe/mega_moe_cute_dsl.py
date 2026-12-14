@@ -76,7 +76,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union, cast
 
 import torch
 import torch.distributed as dist
@@ -90,9 +90,14 @@ from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import MegaMoeBuffers as _MegaMoeBuffers
 from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
     MegaMoECuteDslWeightView,
-    run_cutedsl_megamoe,
+    MegaMoeLaunchBucket,
+    MegaMoeProblem,
+    MegaMoEUgpuWeightLayout,
+    bind_cutedsl_megamoe_nvfp4,
+    prepare_cutedsl_megamoe_nvfp4,
     stage_megamoe_inputs,
 )
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import select_capacity, token_buckets
 from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
     _SM107_GENPHASE_MAX_TOKENS_PER_RANK,
     _megamoe_ugpu_die_smid_mask,
@@ -516,7 +521,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         "mega_fc2_weight",
         "mega_fc2_weight_sf",
     )
-    _ugpu_weight_layout: str = "none"
+    _ugpu_weight_layout: MegaMoEUgpuWeightLayout = "none"
     _ugpu_weight_owner: Optional[LocalizedMegaMoEWeights] = None
     # Subclasses that launch the kernels or size the providers themselves set this to
     # False: they would read the localized bank with the standard layout.
@@ -891,17 +896,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         rungs through 1024; Blackwell keeps the existing 256/1024/4096 ladder.
         Kept small -- each rung multiplies the compile/capture/memory surface.
         """
-        full = int(max_num_tokens)
-        if full <= 0:
-            full = 4096
-        rungs = (
-            (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
-            if get_sm_version() == 107
-            else (256, 1024, 4096)
-        )
-        cand = {b for b in rungs if b < full}
-        cand.add(full)
-        return sorted(cand)
+        return token_buckets(max_num_tokens, get_sm_version())
 
     def _select_launch_max_tokens(self, chunk_max_tokens: Optional[int]) -> int:
         """Pick the smallest ladder bucket that fits ``chunk_max_tokens``.
@@ -918,20 +913,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         buckets = self._maxt_buckets
         if self.tactic_autotune and AutoTuner.get().is_tuning_mode:
             return buckets[-1]
-        if chunk_max_tokens is None or chunk_max_tokens <= 0:
-            return buckets[-1]
-        for b in buckets:
-            if chunk_max_tokens <= b:
-                return b
-        # RAISE (rank-identical input -> lockstep failure). Clamping instead
-        # would raise only on ranks whose local count exceeds the clamp,
-        # desyncing the NVLink barrier and hanging the survivors.
-        raise RuntimeError(
-            f"MegaMoE-CuteDSL: chunk max_tokens_per_rank={chunk_max_tokens} exceeds "
-            f"the top adaptive bucket {buckets[-1]} (per-rank cap = "
-            f"min(moe_max_num_tokens, max_num_tokens)). Raise moe_max_num_tokens or "
-            f"reduce the per-rank chunk."
-        )
+        return select_capacity(buckets, chunk_max_tokens)
 
     def set_adaptive_launch_tokens(
         self, chunk_max_tokens: Optional[int], *, output_dtype: Optional[torch.dtype] = None
@@ -1269,6 +1251,11 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     # ------------------------------------------------------------------
     # Weight lifecycle
     # ------------------------------------------------------------------
+    @property
+    def ugpu_weight_layout(self) -> MegaMoEUgpuWeightLayout:
+        """The packed weight placement selected for this layer at weight creation."""
+        return self._ugpu_weight_layout
+
     def _configure_ugpu_localization(self, layout: str) -> None:
         """Select a die-aware weight layout before any weights or providers exist."""
         if self._weights_created or self._ugpu_weight_layout != "none":
@@ -1303,10 +1290,13 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 "use n_split where the model's shapes allow it.",
                 key="megamoe_ugpu_expert_half_prefill",
             )
-        self._ugpu_weight_layout = layout
+        self._ugpu_weight_layout = cast(MegaMoEUgpuWeightLayout, layout)
 
     def _install_ugpu_localized_weights(self) -> None:
         """Move this layer's packed bank into die-local VMM memory, once."""
+        layout = self._ugpu_weight_layout
+        if layout == "none":
+            raise RuntimeError("Select expert_half or n_split before installing localized weights")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Install localized MegaMoE weights before CUDA graph capture")
         # Map the SM dies now (when the CuTe DSL cannot read them), before any graph capture
@@ -1319,10 +1309,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # 3.3 GiB bank failed with 5.5 GiB free), and loads that fit keep the single
         # empty_cache() the model loader runs after the post-load walk.
         try:
-            owner = localize_megamoe_weights(*originals.values(), mode=self._ugpu_weight_layout)
+            owner = localize_megamoe_weights(*originals.values(), mode=layout)
         except LocalizedAllocationOutOfMemory:
             torch.cuda.empty_cache()
-            owner = localize_megamoe_weights(*originals.values(), mode=self._ugpu_weight_layout)
+            owner = localize_megamoe_weights(*originals.values(), mode=layout)
         committed = False
         try:
             aliases = (owner.fc1_weight, owner.fc1_weight_sf, owner.fc2_weight, owner.fc2_weight_sf)
@@ -1439,7 +1429,6 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         """
         from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
             get_megamoe_symm_provider,
-            query_megamoe_kernel_properties,
         )
 
         if self._ep_pg is None:
@@ -1454,33 +1443,33 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         scratch_shared_workspace_bytes = 0
         self._profiling_scratch_provider_ref = None
         self._launch_buffers.clear()
+        problem = MegaMoeProblem(
+            world_size=self.ep_size,
+            local_rank=self.ep_rank,
+            top_k=top_k,
+            local_experts=self.compute_slot_count,
+            hidden=self.hidden_size,
+            intermediate=int(self.intermediate_size_per_partition),
+            apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
+            gate_up_clamp=self.act_clamp,
+            swiglu_alpha=self.act_alpha
+            if self.activation_type is ActivationType.SwigluBias
+            else None,
+            swiglu_beta=self.act_beta
+            if self.activation_type is ActivationType.SwigluBias
+            else None,
+            situ_beta=self.act_alpha if self.activation_type is ActivationType.SiTu else None,
+            situ_linear_beta=self.act_beta if self.activation_type is ActivationType.SiTu else None,
+            combine_format=self.combine_format,
+            ugpu_weight_layout=self._ugpu_weight_layout,
+        )
+        self._fixed_kernels = {}
         for max_T in self._maxt_buckets:
-            properties = query_megamoe_kernel_properties(
-                world_size=self.ep_size,
-                num_topk=top_k,
-                num_experts_per_rank=self.compute_slot_count,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=int(self.intermediate_size_per_partition),
-                expand_intermediate_size_per_partition=int(
-                    self.expand_intermediate_size_per_partition
-                ),
-                max_tokens_per_rank=max_T,
-                apply_topk_in_fc1=bool(self.apply_topk_in_fc1),
-                gate_up_clamp=self.act_clamp,
-                swiglu_alpha=(
-                    self.act_alpha if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                swiglu_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SwigluBias else None
-                ),
-                situ_beta=(self.act_alpha if self.activation_type is ActivationType.SiTu else None),
-                situ_linear_beta=(
-                    self.act_beta if self.activation_type is ActivationType.SiTu else None
-                ),
-                in_kernel_fc2_reduce=self._use_in_kernel_fc2_reduce(max_T),
-                combine_format=self.combine_format,
-                ugpu_weight_layout=self._ugpu_weight_layout,
+            kernel = bind_cutedsl_megamoe_nvfp4(
+                problem, max_T, self._use_in_kernel_fc2_reduce(max_T)
             )
+            self._fixed_kernels[max_T] = kernel
+            properties = kernel.properties
             shared_workspace_bytes = properties.shared_workspace_bytes
             if properties.supports_direct_inputs:
                 self._genphase_direct_input_buckets.add(max_T)
@@ -1630,7 +1619,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             slot_ids.shape
         )
 
-    _run_cutedsl_core = staticmethod(run_cutedsl_megamoe)
+    _run_cutedsl_core = None
     packed_weights_spec = None
     _bound_weight_view: Optional[MegaMoECuteDslWeightView] = None
 
@@ -2279,6 +2268,46 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         views the op may then reuse. ``before_launch`` is
         ``MoERunContext.before_launch``, issued right before the op.
         """
+        # A target with its own recorded launches needs the final prepared
+        # operands here, inside the runner context. Tuned launches, helper
+        # slots and shared experts require the extended ABI below.
+        if (
+            self._run_cutedsl_core is not None
+            and world_size > 1
+            and not self.tactic_autotune
+            and replica_plan is None
+            and self._shared_expert is None
+            and self._pending_unreduced_slot is None
+        ):
+            bufs = _MegaMoeBuffers(
+                activation=activation,
+                activation_sf=activation_sf,
+                topk_idx_local=topk_idx,
+                topk_weights=topk_weights,
+                combine_output=combine_output,
+                shared_workspace=shared_workspace,
+                peer_offsets=tuple(peer_offsets),
+            )
+            bucket = MegaMoeLaunchBucket(
+                self._fixed_kernels[launch_max_T],
+                bufs,
+                self._cute_weight_cache,
+                self._symm_providers[launch_max_T].cute_views if staged_inputs else None,
+            )
+            if before_launch is not None:
+                before_launch()
+            return self._run_cutedsl_core(
+                bucket=bucket,
+                x=activation,
+                x_sf=activation_sf,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                weight_view=weight_view,
+                num_tokens=num_tokens,
+                staged=True,
+                apply_topk_in_fc1=self.apply_topk_in_fc1,
+            ).to(output_dtype)
+
         generation_tensor = (
             replica_plan.ready_generation_tensor if replica_plan is not None else None
         )
@@ -2749,36 +2778,46 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     f"{bufs.activation.data_ptr():#x}. Set the bucket hint before quantize_input "
                     f"and run_moe on its output."
                 )
-        return self._run_cutedsl_core(
+        inputs = prepare_cutedsl_megamoe_nvfp4(
             bufs=bufs,
             x=x,
             x_sf=x_sf,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
-            weight_view=weight_view,
             num_tokens=num_tokens,
             top_k=top_k,
-            hidden=hidden,
-            intermediate=self.intermediate_size_per_partition,
-            local_experts=self.compute_slot_count,
-            output_dtype=output_dtype,
-            world_size=self.ep_size,
-            local_rank=self.ep_rank,
-            launch_max_T=launch_max_T,
             stage_inputs=self._stage_inputs,
-            launch=self._launch_megamoe_kernel,
             direct_inputs_eligible=not inputs_staged
             and self._may_read_inputs_in_place(num_tokens, launch_max_T),
             routes_staged=routes_staged,
             activation_staged=activation_staged,
             payload_staged=payload_staged,
             replica_plan=replica_plan,
-            before_launch=before_launch,
             live_row_word=(
                 live_rows.current_word(device)
                 if launch_max_T in self._padding_drop_buckets
                 else None
             ),
+        )
+        return self._launch_megamoe_kernel(
+            activation=inputs.activation,
+            activation_sf=inputs.activation_sf,
+            topk_idx=inputs.topk_idx_local,
+            topk_weights=inputs.topk_weights,
+            weight_view=weight_view,
+            combine_output=inputs.combine_output,
+            shared_workspace=inputs.shared_workspace,
+            world_size=self.ep_size,
+            local_rank=self.ep_rank,
+            top_k=top_k,
+            hidden=hidden,
+            peer_offsets=inputs.peer_offsets,
+            num_tokens=num_tokens,
+            output_dtype=output_dtype,
+            launch_max_T=launch_max_T,
+            replica_plan=replica_plan,
+            staged_inputs=inputs is bufs,
+            before_launch=before_launch,
         )
 
 

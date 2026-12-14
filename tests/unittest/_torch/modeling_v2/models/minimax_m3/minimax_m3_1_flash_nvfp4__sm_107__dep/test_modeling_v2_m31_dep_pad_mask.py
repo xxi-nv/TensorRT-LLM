@@ -29,38 +29,38 @@ DUMMY = 9
 
 
 class _Backend(TrtllmCutedslMegaMoeLocalNvfp4Impl):
-    """The MegaMoE local backend's pad-mask interface, recording the masks it is handed."""
+    """Use the real mask hand-off without allocating the launch buffers."""
 
-    def __init__(self, decline=None):
+    def __init__(self):
         torch.nn.Module.__init__(self)
-        self.masks = []
-        self._decline = decline
-
-    def set_pad_mask(self, mask):
-        self.masks.append(mask)
-
-    def pad_mask_decline_reason(self):
-        return self._decline
+        self.apply_topk_in_fc1 = False
+        self._pad_mask = None
 
 
 class _Experts(torch.nn.Module):
-    def __init__(self, backend):
+    def __init__(self, moe_max_num_tokens: int):
         super().__init__()
-        self.backend = backend
+        self.backend = _Backend()
+        self.moe_max_num_tokens = moe_max_num_tokens
 
-    def forward(self, hidden_states, router_logits, **kwargs):
-        return hidden_states
+    def forward(self, hidden_states, router_logits, *, launch_rows: int | None = None):
+        """Return what the first launch consumes after ADP stripping and chunking."""
+        rows = hidden_states.shape[0] if launch_rows is None else launch_rows
+        return self.backend._take_pad_mask(rows)
 
 
-def _layer(backend):
-    return SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=_Experts(backend)))
+def _layer(moe_max_num_tokens: int):
+    experts = _Experts(moe_max_num_tokens)
+    return SimpleNamespace(block_sparse_moe=SimpleNamespace(experts=experts))
 
 
-def _metadata(slots, dummy=DUMMY, num_contexts=0):
+def _metadata(slots, dummy=DUMMY, num_contexts=0, counts=None):
     spec = SimpleNamespace(
         batch_slot_ids=torch.tensor(slots), dummy_slot_row=dummy, is_ragged_verify=False
     )
-    return SimpleNamespace(num_contexts=num_contexts, num_seqs=len(slots)), spec
+    return SimpleNamespace(
+        num_contexts=num_contexts, num_seqs=len(slots), all_rank_num_tokens=counts
+    ), spec
 
 
 def test_the_mask_marks_the_padding_requests_rows():
@@ -74,37 +74,92 @@ def test_the_mask_marks_the_padding_requests_rows():
     assert state.mask is None
 
 
-@pytest.mark.parametrize("case", ["context", "uneven", "unpublished", "no_spec", "no_attn"])
-def test_no_mask_outside_a_uniform_generation_step(case):
+@pytest.mark.parametrize(
+    "case", ["context", "uneven", "empty", "unpublished", "no_spec", "no_attn"]
+)
+def test_no_mask_outside_a_uniform_generation_step(case: str) -> None:
     attn, spec = _metadata(
         [3, DUMMY, DUMMY, 1],
         dummy=0 if case == "unpublished" else DUMMY,
         num_contexts=1 if case == "context" else 0,
     )
+    # A context must disqualify the step even when the generation rows divide evenly.
+    num_tokens = (attn.num_seqs - attn.num_contexts) * ROWS
+    if case == "empty":
+        num_tokens = 0
+    elif case == "uneven":
+        num_tokens += 1
     state = pad_mask.PadMask()
     state.begin(
         None if case == "no_attn" else attn,
         None if case == "no_spec" else spec,
-        4 * ROWS + (1 if case == "uneven" else 0),
+        num_tokens,
     )
     assert state.mask is None
+    assert state.requests is None
 
 
-def test_a_launch_of_the_mask_rows_takes_it_and_others_take_none():
-    backend = _Backend()
-    layer = _layer(backend)
-    state = pad_mask.PadMask()
+@pytest.mark.parametrize("counts", [None, [16], [8, 16, 8, 16]])
+def test_a_launch_of_the_mask_rows_takes_it_and_others_take_none(counts):
+    layer = _layer(moe_max_num_tokens=16)
+    state = pad_mask.PadMask(rank=1)
     assert pad_mask.install([layer], state) == (1, None)
+    state.lc2_layers = 1
+    attn, spec = _metadata([DUMMY, 2], counts=counts)
+    state.begin(attn, spec, 2 * ROWS)
+    assert state.lc2_seq_lens(torch.tensor([8, 300])).tolist() == [0, 300]
+    assert state.mask is not None
+    experts = layer.block_sparse_moe.experts
+    assert experts(torch.zeros(2 * ROWS, 4), None) is state.mask
+    assert experts(torch.zeros(2 * ROWS + 1, 4), None) is None
+    state.end()
+    assert experts(torch.zeros(2 * ROWS, 4), None) is None
+
+
+@pytest.mark.parametrize(
+    "num_tokens,counts,first_launch_rows",
+    [
+        pytest.param(64, [64] * 4, 32, id="local-chunking"),
+        pytest.param(32, [32, 32, 64, 32], 16, id="peer-chunking"),
+        pytest.param(32, [32, 24, 32, 32], 24, id="adp-padding"),
+        pytest.param(32, [32, 0, 32, 32], 0, id="idle-rank"),
+        pytest.param(64, None, 32, id="chunking-without-counts"),
+    ],
+)
+def test_partial_launch_disables_both_moe_mask_and_lc2_skip(
+    num_tokens: int, counts: list[int] | None, first_launch_rows: int
+) -> None:
+    layer = _layer(moe_max_num_tokens=32)
+    state = pad_mask.PadMask(rank=1)
+    assert pad_mask.install([_layer(64), layer, _layer(64)], state) == (3, None)
+    state.lc2_layers = 1
+    attn, spec = _metadata([DUMMY, *range(1, num_tokens // ROWS)], counts=counts)
+    seq_lens = torch.full((attn.num_seqs,), 8, dtype=torch.int32)
+    state.begin(attn, spec, num_tokens)
+
+    # Attention sees the request lengths before the experts' pre-hook runs.
+    assert state.lc2_seq_lens(seq_lens) is seq_lens
+    experts = layer.block_sparse_moe.experts
+    assert experts(torch.zeros(num_tokens, 4), None, launch_rows=first_launch_rows) is None
+
+
+def test_end_discards_the_mask_after_routing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = pad_mask.PadMask()
+    layer = _layer(moe_max_num_tokens=32)
+    pad_mask.install([layer], state)
+    experts = layer.block_sparse_moe.experts
     attn, spec = _metadata([DUMMY, 2])
     state.begin(attn, spec, 2 * ROWS)
-    mask = state.mask
-    experts = layer.block_sparse_moe.experts
-    experts(torch.zeros(2 * ROWS, 4), None)
-    experts(torch.zeros(2 * ROWS + 1, 4), None)
+
+    def fail_route(*args: object) -> None:
+        assert experts.backend._pad_mask is state.mask and state.mask is not None
+        raise RuntimeError("routing failed")
+
+    monkeypatch.setattr(experts, "forward", fail_route)
+    with pytest.raises(RuntimeError, match="routing failed"):
+        experts(torch.zeros(2 * ROWS, 4), None)
     state.end()
-    experts(torch.zeros(2 * ROWS, 4), None)
-    assert backend.masks[0] is mask
-    assert backend.masks[1:] == [None, None]
+    assert experts.backend._take_pad_mask(2 * ROWS) is None
 
 
 def _armed(slots, lc2_layers=2):

@@ -71,11 +71,11 @@ MEGA_TENSORS = (
     "mega_fc1_weight_sf",
     "mega_fc2_weight",
     "mega_fc2_weight_sf",
+    "fc31_input_scale",
+    "fc2_input_scale",
     "fc31_alpha",
     "fc2_alpha",
     "fc1_norm_const",
-    "fc31_input_scale",
-    "fc2_input_scale",
 )
 
 
@@ -324,11 +324,14 @@ def _check_case(case: str, v1, new, routing_method, rank: int, tune: bool) -> li
         outputs["late_input"] = new(
             x_late, logits, route=route, all_rank_num_tokens=counts, input_ready_event=ready
         ).clone()
+        kernel = new.workspace.select_bucket(max(counts)).kernel
     torch.cuda.synchronize()
 
     want = outputs["v1"]
-    bucket = new._select_bucket(max(counts))
-    path = "direct" if num_tokens == bucket and bucket in new._direct_input_buckets else "staged"
+    bucket = kernel.capacity
+    path = (
+        "direct" if num_tokens == bucket and kernel.properties.supports_direct_inputs else "staged"
+    )
     rows = [
         _row(case, "shape", tuple(want.shape) == (num_tokens, HIDDEN), str(tuple(want.shape))),
         _row(
@@ -392,28 +395,34 @@ def test_k3_megamoe_binds_materialized_experts_after_meta_init():
 
 
 @pytest.mark.cpu_only
-def test_k3_streamed_slots_match_launch_layout_and_rebind():
+def test_k3_streamed_slots_match_launch_layout_and_rebind() -> None:
     """Check actual streamed rows against the layout, then replace a resident parameter."""
-    target = importlib.import_module(f"{K3}.kimi_k3_nvfp4__sm_107__dep16.modeling")
-    h, i, slots = 128, 64, 2
+    target = importlib.import_module(f"{K3}.kimi_k3_nvfp4__sm_107__dep16.weights")
+    h, i, slots = 192, 64, 2
     experts = target.K3MegaMoeNvfp4Experts(
         num_experts=4, hidden_size=h, intermediate_size=i, ep_size=2, ep_rank=1
     )
     experts.create_weights()
+    assert tuple(name for name, _ in experts.named_parameters(recurse=False)) == MEGA_TENSORS
+    # FC2 block scales pad 192 rows to two 128-row tiles.
+    assert experts.mega_fc2_weight_sf.shape == (slots, 256 * (i // SV))
+    for scale in (experts.fc31_input_scale, experts.fc2_input_scale):
+        torch.testing.assert_close(scale, torch.ones((), dtype=torch.float32))
     assert experts.weight_view.fc1_weight is experts.mega_fc1_weight
     experts.prepare_streaming_load()
     gen = torch.Generator().manual_seed(29)
 
-    def raw(n, k):
+    def raw(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         weight = torch.randint(0, 256, (n, k // 2), generator=gen, dtype=torch.uint8)
         scale = torch.randint(0, 127, (n, k // 16), generator=gen, dtype=torch.uint8)
         return weight, scale.view(torch.float8_e4m3fn)
 
     ckpt = [(raw(i, h), raw(i, h), raw(h, i)) for _ in range(4)]
+    w2_weight_scales = torch.tensor([2.0, 0.5], dtype=torch.float32)
     for slot, expert_id in enumerate(experts.initial_local_expert_ids):
-        experts.load_expert(
-            global_expert_id=expert_id, local_slot_id=slot, **_expert_tensors(ckpt, expert_id)
-        )
+        tensors = _expert_tensors(ckpt, expert_id)
+        tensors["w2_weight_scale_2"] = w2_weight_scales[slot]
+        experts.load_expert(global_expert_id=expert_id, local_slot_id=slot, **tensors)
     experts.finalize()
     packed = experts.weight_view
     local = ckpt[2:]
@@ -427,8 +436,9 @@ def test_k3_streamed_slots_match_launch_layout_and_rebind():
     assert torch.equal(packed.fc2_weight, layout.fc2_weight.apply(fc2_weights))
     assert torch.equal(packed.fc2_weight_sf, layout.fc2_scale.apply(fc2_scales))
     torch.testing.assert_close(packed.fc31_alpha, torch.full((slots,), X_INPUT_SCALE))
-    torch.testing.assert_close(packed.fc2_alpha, torch.tensor([W2_INPUT_SCALE, W2_INPUT_SCALE / 2]))
-    torch.testing.assert_close(packed.fc1_norm_const, 1 / packed.fc2_alpha)
+    w2_input_scales = torch.tensor([W2_INPUT_SCALE, W2_INPUT_SCALE / 2], dtype=torch.float32)
+    torch.testing.assert_close(packed.fc2_alpha, w2_input_scales * w2_weight_scales)
+    torch.testing.assert_close(packed.fc1_norm_const, w2_input_scales.reciprocal())
 
     # A GMS reader receives resident tensors after construction; rebinding must only read them.
     resident = torch.nn.Parameter(packed.fc2_weight.clone(), requires_grad=False)

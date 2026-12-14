@@ -7,9 +7,9 @@ A decode graph runs at its bucket's request count, so a rank with fewer live req
 requests, whose rows (``spec_metadata.batch_slot_ids == dummy_slot_row``) otherwise route, dispatch and run like real
 tokens. ``install`` puts a forward pre-hook on every MoE layer whose backend takes a pad mask (the MegaMoE local
 backend's ``set_pad_mask``). ``PadMask.begin`` builds the step's uint8 row mask once per forward from the speculative
-metadata, with device ops on static shapes, so a captured graph rebuilds it at every replay. Each hook hands the mask to
-the backend's next launch when that launch has exactly the mask's rows; the backend then sends the masked rows to no
-expert (ids -1, weights 0) and leaves the real rows' outputs unchanged.
+metadata, with device ops on static shapes, so a captured graph rebuilds it at every replay. The mask requires one
+MoE launch covering all local input rows. If any rank needs chunking or this rank strips ADP padding, the step skips
+both the MoE mask and the LC2 optimization.
 
 Once a MoE layer takes the mask, ``arm_lc2`` also routes the LC2 decode's KV lengths through ``PadMask.lc2_seq_lens``:
 a copy of the step's per-request lengths with the padding requests' set to 0, so LC2 selects no block for their rows and
@@ -67,6 +67,8 @@ class PadMask:
     def __init__(self, rank: int = 0):
         self.mask: Optional[torch.Tensor] = None
         self.requests: Optional[torch.Tensor] = None
+        self.moe_max_num_tokens: Optional[int] = None
+        self._last_backend: Optional[TrtllmCutedslMegaMoeLocalNvfp4Impl] = None
         #: The LC2 layers that skip the padding requests (set by ``arm_lc2``).
         self.lc2_layers = 0
         self._rank = rank
@@ -85,17 +87,27 @@ class PadMask:
         num_contexts = attn_metadata.num_contexts
         batch_size = attn_metadata.num_seqs
         num_gens = batch_size - num_contexts
-        if num_contexts or num_gens <= 0 or num_tokens % num_gens:
+        if num_contexts or num_gens <= 0 or num_tokens <= 0 or num_tokens % num_gens:
             return
         if getattr(spec_metadata, "dummy_slot_row", 0) <= 0:
             self._log_once("no mask: dummy_slot_row is not published yet")
+            return
+        # LC2 runs before the MoE pre-hook. Fused-comm strips local ADP padding and
+        # splits every rank's rows when even one rank exceeds the launch limit.
+        counts = attn_metadata.all_rank_num_tokens or (num_tokens,)
+        local = self._rank if len(counts) > 1 else 0
+        if local >= len(counts) or counts[local] != num_tokens:
+            self._log_once("no mask: MoE does not cover the local input rows")
+            return
+        if self.moe_max_num_tokens is not None and max(counts) > self.moe_max_num_tokens:
+            self._log_once("no mask: MoE runs in chunks")
             return
         requests = _padding_row_mask(spec_metadata, num_gens, num_contexts, batch_size, 1)
         if requests is None:
             return
         rows = num_tokens // num_gens
         self.requests = requests
-        self.mask = (requests.repeat_interleave(rows) if rows > 1 else requests).to(torch.uint8)
+        self.mask = (requests if rows == 1 else requests.repeat_interleave(rows)).to(torch.uint8)
         lc2 = f"on {self.lc2_layers} layers" if self.lc2_layers else "off"
         self._log_once(
             f"engaged at {num_tokens} rows ({num_gens} requests): MoE mask on, LC2 skip {lc2}"
@@ -123,7 +135,23 @@ class PadMask:
             self._logged.add(outcome)
             logger.info(f"[M3.1 DEP] rank {self._rank}: PAD_MASK {outcome}")
 
+    def hand_over(self, experts: torch.nn.Module, args: tuple[object, ...]) -> None:
+        """Give the MoE backend the mask only for the same rows the model received."""
+        mask = self.mask
+        if mask is not None:
+            shape = getattr(args[0], "shape", None) if args else None
+            if not shape or shape[0] != mask.numel():
+                mask = None
+        backend = experts.backend
+        backend.set_pad_mask(mask)
+        self._last_backend = backend if mask is not None else None
+
     def end(self) -> None:
+        # A failed route can leave the last layer's mask for the next step's
+        # prestage_route_quant, which runs before the experts' pre-hook.
+        if self._last_backend is not None:
+            self._last_backend.set_pad_mask(None)
+            self._last_backend = None
         self.mask = self.requests = None
         self._lc2_key = self._lc2_seq_lens = None
 
@@ -144,18 +172,21 @@ def install(layers: Iterable[torch.nn.Module], state: PadMask) -> Tuple[int, Opt
     the first such layer's reason."""
     if not PAD_MASK:
         return 0, None
-    hooked, left_out = 0, None
+    limits: list[int] = []
+    left_out = None
     for layer in layers:
         reason = decline_reason(layer)
         if reason is None:
             experts = layer.block_sparse_moe.experts
             if not getattr(experts, _HOOKED, False):
-                experts.register_forward_pre_hook(_hand_over(state, experts.backend))
+                experts.register_forward_pre_hook(state.hand_over)
                 setattr(experts, _HOOKED, True)
-            hooked += 1
+            limits.append(experts.moe_max_num_tokens)
         elif reason != "no MoE" and left_out is None:
             left_out = reason
-    return hooked, left_out
+    # Every hooked layer shares the same LC2 decision for the whole step.
+    state.moe_max_num_tokens = min(limits, default=None)
+    return len(limits), left_out
 
 
 def arm_lc2(state: PadMask, moe_layers: int, lc2_layers: int) -> int:
@@ -164,13 +195,3 @@ def arm_lc2(state: PadMask, moe_layers: int, lc2_layers: int) -> int:
     state.lc2_layers = lc2_layers if LC2_PAD_SKIP and moe_layers and lc2_layers else 0
     lc2_decode.set_pad_rows(state if state.lc2_layers else None)
     return state.lc2_layers
-
-
-def _hand_over(state: PadMask, backend):
-    def hook(module, args):
-        mask = state.mask
-        shape = getattr(args[0], "shape", None) if args else None
-        rows = shape[0] if shape else None
-        backend.set_pad_mask(mask if mask is not None and mask.numel() == rows else None)
-
-    return hook

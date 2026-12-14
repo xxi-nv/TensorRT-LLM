@@ -34,7 +34,7 @@ from safetensors import safe_open
 from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.megamoe_weights import (
-    MoEWeightsSpec as MegaMoEWeightsSpec,
+    MegaMoECuteDslNvfp4WeightsSpec,
 )
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
@@ -50,25 +50,22 @@ class W(NamedTuple):
     dtype: torch.dtype
 
 
-class MoEWeightsSpec(MegaMoEWeightsSpec):
+class _K3MegaMoEWeightsSpec(MegaMoECuteDslNvfp4WeightsSpec):
     """The dep16 layer's registered parameter names, streaming packer, and kernel binding."""
 
     def entries(self) -> tuple[W, ...]:
-        h, i, e = self.hidden, self.intermediate, self.local_experts
-
-        def blocked_scale_size(rows: int, cols: int) -> int:
-            return ((rows + 127) // 128) * 128 * ((cols + 3) // 4) * 4
-
+        planes = {name: W(name, shape, dtype) for name, shape, dtype in self.storage_entries()}
+        # Kimi registers the two rank-wide input scales before the per-expert scalars.
         return (
-            W("mega_fc1_weight", (e, 2 * i, h // 2), torch.uint8),
-            W("mega_fc1_weight_sf", (e, blocked_scale_size(2 * i, h // 16)), torch.uint8),
-            W("mega_fc2_weight", (e, h, i // 2), torch.uint8),
-            W("mega_fc2_weight_sf", (e, blocked_scale_size(h, i // 16)), torch.uint8),
+            planes["mega_fc1_weight"],
+            planes["mega_fc1_weight_sf"],
+            planes["mega_fc2_weight"],
+            planes["mega_fc2_weight_sf"],
             W("fc31_input_scale", (), torch.float32),
             W("fc2_input_scale", (), torch.float32),
-            W("fc31_alpha", (e,), torch.float32),
-            W("fc2_alpha", (e,), torch.float32),
-            W("fc1_norm_const", (e,), torch.float32),
+            planes["fc31_alpha"],
+            planes["fc2_alpha"],
+            planes["fc1_norm_const"],
         )
 
     def declare(self, layer: nn.Module) -> None:
@@ -166,7 +163,7 @@ class K3MegaMoeNvfp4Experts(nn.Module):
         self._staged: Optional[Dict] = None
         self._streamed_expert_slots: set = set()
         self._weights_created = False
-        self.spec = MoEWeightsSpec(hidden_size, intermediate_size, per_rank)
+        self.spec = _K3MegaMoEWeightsSpec(hidden_size, intermediate_size, per_rank)
 
     def create_weights(self) -> None:
         """Create the parameters (once; on the current default device)."""
